@@ -197,6 +197,19 @@ export component SettingsWindow inherits Window {
                     border-radius: 1.5px;
                     background: Theme.fill-3;
                 }
+                // More below: the column fades into the footer over a
+                // hairline, instead of being cut mid-row.
+                if -flick.viewport-y < flick.viewport-height - flick.height - 1px: Rectangle {
+                    y: parent.height - self.height;
+                    width: parent.width;
+                    height: 24px;
+                    background: @linear-gradient(180deg, #FFF6F100 0%, Theme.base 100%);
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.hairline;
+                    }
+                }
             }
         }
 

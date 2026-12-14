@@ -328,23 +328,26 @@ component RowView inherits Rectangle {
         }
 
         // Under an answer or a run: its buttons, then the quiet usage line.
-        if root.it.kind == "meta": HorizontalLayout {
+        // The usage line sits under the buttons, so a narrow window never
+        // squeezes it to an ellipsis.
+        if root.it.kind == "meta": VerticalLayout {
             padding-left: root.indent;
             spacing: Theme.sp-2;
-            Buttons {
-                list: root.it.buttons;
-                key: root.it.key;
-                button(k, id, x, t, b) => {
-                    root.button(k, id, x, t, b);
+            HorizontalLayout {
+                alignment: start;
+                Buttons {
+                    list: root.it.buttons;
+                    key: root.it.key;
+                    button(k, id, x, t, b) => {
+                        root.button(k, id, x, t, b);
+                    }
                 }
             }
-            Text {
+            if root.it.sub != "": Text {
                 text: root.it.sub;
                 font-size: Theme.meta;
                 color: Theme.label-3;
-                vertical-alignment: center;
                 overflow: elide;
-                horizontal-stretch: 1;
             }
         }
 
@@ -778,13 +781,23 @@ export component OutputWindow inherits Window {
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
-                    if root.target: Text {
-                        text: "\u{25CF}";
-                        font-size: 8px * Theme.text-scale;
-                        color: Theme.accent;
-                        vertical-alignment: center;
-                        width: 14px * Theme.text-scale;
-                        horizontal-alignment: center;
+                    // Says in words where the bar's next question goes.
+                    if root.target: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 20px * Theme.text-scale;
+                            width: next-cap.preferred-width + 2 * Theme.sp-2;
+                            border-radius: self.height / 2;
+                            background: Theme.accent-wash;
+                            next-cap := Text {
+                                text: "Next question";
+                                font-size: Theme.meta;
+                                font-weight: 600;
+                                color: Theme.accent-text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
                     if root.copy-all-shown: IconButton {
                         glyph: root.copy-all-done ? Glyph.check : Glyph.copy;

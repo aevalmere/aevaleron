@@ -11,9 +11,13 @@ export struct ModelRow {
     marked: bool,
 }
 
+// What hangs under the bar: paper with the same hairline edge as every
+// other window, so it reads as one family over any wallpaper.
 component Plate inherits Rectangle {
     background: Theme.base;
     border-radius: Theme.r-plate;
+    border-width: 1px;
+    border-color: Theme.hairline;
 }
 
 export component BarWindow inherits Window {
@@ -136,8 +140,8 @@ export component BarWindow inherits Window {
         height: self.width;
         border-radius: self.width / 2;
         background: orb-touch.has-hover ? Theme.raised : Theme.base;
-        border-width: root.pill-orbit ? 2px : 0px;
-        border-color: Theme.accent;
+        border-width: root.pill-orbit ? 2px : 1px;
+        border-color: root.pill-orbit ? Theme.accent : Theme.hairline;
         animate background { duration: Theme.fast; }
 
         Text {
@@ -192,6 +196,9 @@ export component BarWindow inherits Window {
             min-height: 56px * Theme.text-scale;
             border-radius: min(self.height / 2, Theme.r-sheet);
             background: Theme.base;
+            border-width: 1px;
+            border-color: root.input-focused ? Theme.slate-mist : Theme.hairline;
+            animate border-color { duration: Theme.fast; }
 
             HorizontalLayout {
                 padding-left: Theme.sp-2;
@@ -433,6 +440,7 @@ export component BarWindow inherits Window {
             alignment: start;
             for ex[i] in root.examples: Chip {
                 text: ex;
+                solid: true;
                 clicked => { root.example-clicked(i); }
             }
         }

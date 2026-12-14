@@ -157,12 +157,18 @@ export component Chip inherits Rectangle {
     in property <string> glyph;
     in property <string> trailing;
     in property <bool> prominent: false;
+    // On a see-through window (the bar's suggestions): paper under it and
+    // the paper edge round it, so it reads over any wallpaper.
+    in property <bool> solid: false;
     callback clicked();
     callback trailing-clicked();
 
     height: 28px * Theme.text-scale;
     border-radius: self.height / 2;
-    background: prominent ? Theme.accent-wash : chip-touch.has-hover ? Theme.fill-3 : Theme.fill-2;
+    border-width: solid ? 1px : 0px;
+    border-color: Theme.hairline;
+    background: solid ? (chip-touch.has-hover ? Theme.plate : Theme.base)
+        : prominent ? Theme.accent-wash : chip-touch.has-hover ? Theme.fill-3 : Theme.fill-2;
     animate background { duration: Theme.fast; }
 
     chip-touch := TouchArea {
