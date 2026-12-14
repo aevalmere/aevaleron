@@ -931,8 +931,8 @@ impl Store {
         v
     }
 
-    /// Read for migration and `overlay:state.outputPos` only; floating
-    /// output windows ignore it (PARITY section 26).
+    /// Where the person last dropped an output window. Once one was
+    /// dragged (`docked: false`), new ones open there (layout::place_saved).
     pub fn get_output_pos(&self) -> Value {
         let p = self.raw("outputPos");
         let mut base = sanitize_pos(p.as_ref());

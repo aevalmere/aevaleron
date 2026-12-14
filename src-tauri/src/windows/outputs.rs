@@ -293,14 +293,30 @@ pub fn show(app: &AppHandle, label: &str) {
         Some(r) if fixed => layout::clamp_to(wa, Rect::new(r.x, r.y, size.0, size.1)),
         Some(r) => room_around(wa, bar, visible(r, o.sheet), size.1),
         None => {
-            let anchor = Anchor::from_value(&store::get().get_overlay_pos());
             let first = layout::output_height(wa, o.content_height, o.user_height);
             let open = open_rects(app, label);
-            let spot = layout::place_output(wa, bar, &anchor, (size.0, first), &open);
-            if fixed {
-                spot
-            } else {
-                room_around(wa, bar, spot, size.1)
+            // Once the person has dropped an answer somewhere, new ones open
+            // there (or in the free column beside it), growing away from
+            // the edge that spot hugs.
+            let saved = store::get().get_output_pos();
+            let dropped = (saved["docked"] == json!(false))
+                .then(|| Anchor::from_value(&saved))
+                .and_then(|a| {
+                    layout::place_saved(wa, &a, bar, (size.0, first), &open)
+                        .map(|r| (r, a.v == "bottom"))
+                });
+            match dropped {
+                Some((spot, _)) if fixed => spot,
+                Some((spot, up)) => layout::output_glass(wa, spot, size.1, up),
+                None => {
+                    let anchor = Anchor::from_value(&store::get().get_overlay_pos());
+                    let spot = layout::place_output(wa, bar, &anchor, (size.0, first), &open);
+                    if fixed {
+                        spot
+                    } else {
+                        room_around(wa, bar, spot, size.1)
+                    }
+                }
             }
         }
     };

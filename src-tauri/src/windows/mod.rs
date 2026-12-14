@@ -854,6 +854,9 @@ pub fn trigger_capture(app: &AppHandle) {
     bar_mark("display");
     expand_panel(app);
     bar_mark("shown");
+    // Every window the bar took with it comes back (a task's trail too),
+    // then any conversation that was put away by other means.
+    outputs::show_active_windows(app);
     outputs::show_with_chat(app);
 }
 
@@ -1037,7 +1040,10 @@ fn closes_bar(app: &AppHandle, action: &str) -> bool {
 pub fn on_hotkey(app: &AppHandle, action: &str) {
     crate::state::refresh(app);
     if closes_bar(app, action) {
-        collapse_panel(app);
+        // The shortcut that opened the bar puts everything away: the bar
+        // and its answer windows go together, and the next open brings
+        // them all back where they were. Esc still closes the bar alone.
+        minimize(app);
         return;
     }
     match action {

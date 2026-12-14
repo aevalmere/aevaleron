@@ -187,6 +187,47 @@ pub fn place_output(
     cascade_output(wa, first, bar_anchor, size, open)
 }
 
+/// Where a new output window opens once the person has dragged one: the
+/// spot they last dropped one at, or the free column beside it (one window
+/// width plus the 12 px gap, toward the middle of the screen first). None
+/// when neither the spot nor any column along it is free of the bar and the
+/// open windows; the caller then places it against the bar (`place_output`).
+pub fn place_saved(
+    wa: Rect,
+    saved: &Anchor,
+    bar: Rect,
+    size: (f64, f64),
+    open: &[Rect],
+) -> Option<Rect> {
+    let base = bounds_for_size(wa, size, saved);
+    let free = |r: Rect| !overlaps(r, bar) && !open.iter().any(|o| overlaps(r, *o));
+    if free(base) {
+        return Some(base);
+    }
+    let toward_middle = if base.x + base.width / 2.0 > wa.x + wa.width / 2.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let pitch = size.0 + OUTPUT_GAP;
+    let fits = |x: f64| x >= wa.x && x + size.0 <= wa.x + wa.width;
+    for dir in [toward_middle, -toward_middle] {
+        let mut k = 1.0;
+        loop {
+            let x = base.x + dir * pitch * k;
+            if !fits(x) {
+                break;
+            }
+            let r = Rect::new(x, base.y, size.0, size.1);
+            if free(r) {
+                return Some(r);
+            }
+            k += 1.0;
+        }
+    }
+    None
+}
+
 /// The fallback when every column is taken: 24 px further along the bar's
 /// edge per window already there, wrapping within the work area.
 fn cascade_output(
@@ -461,6 +502,26 @@ mod tests {
         assert_eq!((pos.h.as_str(), pos.v.as_str()), ("left", "top"));
         assert_eq!(r, Rect::new(16.0, 16.0, 420.0, 140.0));
         assert!(find_snap(wa(), Rect::new(600.0, 300.0, 420.0, 140.0), (420.0, 140.0)).is_none());
+    }
+
+    #[test]
+    fn a_new_answer_opens_where_the_last_was_dropped() {
+        let bar = Rect::new(660.0, 16.0, 600.0, 62.0);
+        let saved = a("left", "bottom", 40.0, 60.0);
+        let size = (420.0, 300.0);
+        // Free: exactly the dropped spot.
+        let r = place_saved(wa(), &saved, bar, size, &[]).unwrap();
+        assert_eq!(r, Rect::new(40.0, 1040.0 - 60.0 - 300.0, 420.0, 300.0));
+        // Taken by an open answer: the column beside it, toward the middle.
+        let r2 = place_saved(wa(), &saved, bar, size, &[r]).unwrap();
+        assert_eq!((r2.x, r2.y), (40.0 + 420.0 + OUTPUT_GAP, r.y));
+        // Every column along it taken (or the bar in the way): none.
+        let row: Vec<Rect> = (0..5)
+            .map(|k| Rect::new(40.0 + k as f64 * 432.0, r.y, 420.0, 300.0))
+            .collect();
+        assert!(place_saved(wa(), &saved, bar, size, &row).is_none());
+        let under_bar = a("left", "top", 700.0, 20.0);
+        assert!(place_saved(wa(), &under_bar, bar, size, &[]).is_none_or(|r| !overlaps(r, bar)));
     }
 
     #[test]
