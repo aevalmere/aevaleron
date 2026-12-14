@@ -56,10 +56,10 @@ enum Msg {
 
 /// A job object that kills every process in it when it is closed: on drop,
 /// and by the system if the app itself dies.
-struct Job(isize);
+pub(super) struct Job(isize);
 
 impl Job {
-    fn new() -> Job {
+    pub(super) fn new() -> Job {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::JobObjects::{
@@ -89,7 +89,7 @@ impl Job {
 
     /// Puts the child in the job. A CLI that forks (Codex's script starts
     /// its native binary) has its children follow it in.
-    fn assign(&self, child: &Child) {
+    pub(super) fn assign(&self, child: &Child) {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::AssignProcessToJobObject;
         let Some(raw) = child.raw_handle() else {
@@ -155,7 +155,7 @@ struct Running {
 /// The empty folder each CLI runs in: one per CLI, so the CLIs that record
 /// a project per folder see one project, not one per question. Old files
 /// from a run that never cleaned up are swept.
-fn work_dir(p: Provider) -> std::io::Result<PathBuf> {
+pub(super) fn work_dir(p: Provider) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("aevaleron-cli").join(p.id());
     std::fs::create_dir_all(&dir)?;
     if let Ok(list) = std::fs::read_dir(&dir) {
@@ -184,7 +184,7 @@ fn tag() -> String {
 
 /// The command for `launch` plus `args`, with no console window and every
 /// pipe the run reads or writes.
-fn command(launch: &Launch, args: &[OsString]) -> tokio::process::Command {
+pub(super) fn command(launch: &Launch, args: &[OsString]) -> tokio::process::Command {
     use std::os::windows::process::CommandExt;
     let mut std_cmd = std::process::Command::new(&launch.program);
     std_cmd
@@ -200,7 +200,7 @@ fn command(launch: &Launch, args: &[OsString]) -> tokio::process::Command {
     cmd
 }
 
-fn spawn_error(p: Provider, e: &std::io::Error) -> ApiError {
+pub(super) fn spawn_error(p: Provider, e: &std::io::Error) -> ApiError {
     let name = p.name();
     ApiError::other(format!("{name} could not be started: {e}")).with_code(codes::CLI_MISSING)
 }
@@ -525,7 +525,7 @@ fn detail(parts: &[&str]) -> String {
 /// an unknown model is a 404, no connection is offline, anything else a
 /// server error the person can retry. Gemini CLI exits 41 when it is not
 /// signed in.
-pub fn classify(p: Provider, exit: Option<i32>, parts: &[&str]) -> ApiError {
+pub(super) fn classify(p: Provider, exit: Option<i32>, parts: &[&str]) -> ApiError {
     let name = p.name();
     let all = parts.join("\n").to_lowercase();
     let said = detail(parts);

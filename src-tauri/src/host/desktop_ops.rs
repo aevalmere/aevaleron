@@ -103,6 +103,11 @@ impl DesktopAdapter {
             "foregroundWindow" => d.foreground_window().await,
             "focusWindow" => d.focus_window(&a["handle"]).await,
             "closeWindow" => d.close_window(&a["handle"]).await,
+            "resizeWindow" => {
+                let side = |k: &str| num(&a[k]).unwrap_or(0.0);
+                d.resize_window(&a["handle"], side("width"), side("height"))
+                    .await
+            }
             "monitors" => d.monitors().await,
             "readTree" => d.read_tree(&a).await,
             "find" => {

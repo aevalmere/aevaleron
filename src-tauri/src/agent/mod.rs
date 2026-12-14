@@ -4,6 +4,7 @@
 pub mod auto;
 pub mod describe;
 pub mod gate;
+pub mod media;
 pub mod run;
 pub mod seams;
 pub mod smoke;

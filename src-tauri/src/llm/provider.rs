@@ -117,6 +117,8 @@ impl Provider {
             (Provider::Gemini, Kind::Agent) => "gemini-3.8-flash",
             (Provider::Gemini, Kind::Text) => "gemini-4-argon",
             (Provider::ClaudeCli, Kind::Vision) => "sonnet",
+            // Do tasks are many short turns: the quick model, unless picked.
+            (Provider::ClaudeCli, Kind::Agent) => "haiku",
             (Provider::ClaudeCli, _) => "opus",
             // The model the tool itself is set to: no `--model` goes out.
             (Provider::CodexCli, _) => super::cli::DEFAULT_MODEL,
@@ -268,6 +270,9 @@ mod tests {
         assert_eq!(a.default_model(Kind::Text), "claude-opus-5-5");
         assert_eq!(a.default_model(Kind::Agent), "claude-opus-5-5");
         assert_eq!(a.default_model(Kind::Vision), "claude-sonnet-5-5");
+        let cli = Provider::ClaudeCli;
+        assert_eq!(cli.default_model(Kind::Agent), "haiku");
+        assert_eq!(cli.default_model(Kind::Text), "opus");
     }
 
     #[test]

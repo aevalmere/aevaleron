@@ -163,6 +163,38 @@ pub fn render(body: &Value) -> Rendered {
     }
 }
 
+/// Messages a kept session has not seen yet, in order, as one message:
+/// each one's text and images, with no transcript framing. The model's own
+/// replies are left out; the session already holds them.
+pub fn flat(messages: &[Value]) -> Vec<Part> {
+    let mut parts: Vec<Part> = Vec::new();
+    for m in messages {
+        if m["role"] == "assistant" || m["role"] == "system" {
+            continue;
+        }
+        match &m["content"] {
+            Value::Array(list) => {
+                for p in list {
+                    match p["type"].as_str() {
+                        Some("text") => {
+                            push_text(&mut parts, p["text"].as_str().unwrap_or_default())
+                        }
+                        Some("image_url") => {
+                            let url = p["image_url"]["url"].as_str().unwrap_or_default();
+                            if let Some(img) = data_image(url) {
+                                parts.push(Part::Image(img));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            other => push_text(&mut parts, &text_of(other)),
+        }
+    }
+    parts
+}
+
 /// The message as plain text, each image replaced by `name(i)`: how the
 /// CLIs that take images as files read it.
 pub fn text_with(r: &Rendered, name: impl Fn(usize) -> String) -> String {

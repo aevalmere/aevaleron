@@ -96,10 +96,19 @@ fn entered(name: &str, a: &Value, info: &Seen<'_>) -> Option<String> {
     let raw = match name {
         "type" => js_string(&a["text"]),
         "form_input" => value_text(&a["value"]),
+        // Every path, one a line: the card shows which files leave.
+        "file_upload" => return Some(paths_of(a).join("\n")),
         _ => return None,
     };
     let secret = is_secret(info.node) || is_secret(info.focused);
     Some(if secret { dots(&raw) } else { raw })
+}
+
+/// A `file_upload` step's paths.
+pub fn paths_of(a: &Value) -> Vec<String> {
+    let list = a["paths"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let paths = list.iter().map(js_string).map(|p| p.trim().to_string());
+    paths.filter(|p| !p.is_empty()).collect()
 }
 
 /// The label's quote of what a step enters, as `describe` writes it.
@@ -203,6 +212,28 @@ pub fn describe(name: &str, a: &Value, info: &Seen<'_>) -> String {
             }
         }
         "wait_for" => format!("Wait for {}", quote(&js_string(&a["text"]), 40)),
+        "tabs_context" => format!("List the tabs of {window}"),
+        "resize_window" => {
+            let side = |k: &str| js_num_text(crate::llm::catalogue::js_number(&a[k]).round());
+            format!("Resize {window} to {} by {}", side("width"), side("height"))
+        }
+        "file_upload" => {
+            let paths = paths_of(a);
+            let name = |p: &String| {
+                let last = p.rsplit(['\\', '/']).next();
+                last.unwrap_or_default().to_string()
+            };
+            match paths.as_slice() {
+                [one] => format!("Upload {}", quote(&name(one), 60)),
+                many => format!("Upload {} files", many.len()),
+            }
+        }
+        "gif_creator" => match js_string(&a["action"]).as_str() {
+            "start_recording" => "Start recording".into(),
+            "stop_recording" => "Stop recording".into(),
+            "export" => "Save the recording".into(),
+            _ => "Clear the recording".into(),
+        },
         "clipboard_read" => "Read the clipboard".into(),
         "clipboard_write" => {
             let text = quote(&js_string(&a["text"]), 40);

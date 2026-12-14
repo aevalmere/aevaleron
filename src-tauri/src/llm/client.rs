@@ -437,6 +437,27 @@ impl Llm {
             .unwrap_or_else(|| std::env::var_os("AEVAL_OFFLINE").is_some_and(|v| !v.is_empty()))
     }
 
+    /// A Claude Code process kept for one task's turns, started now so it
+    /// boots while the caller reads the screen (`llm::cli::Session`).
+    /// `None` for every other provider, under fixtures, offline, or when
+    /// the program will not start: the caller then sends each turn the
+    /// ordinary way. `fast` asks for the least thinking. Must be called
+    /// inside the runtime.
+    pub fn cli_session(
+        &self,
+        active: &Active,
+        model: &str,
+        system: &str,
+        fast: bool,
+    ) -> Option<Arc<super::cli::Session>> {
+        let claude = active.provider == Provider::ClaudeCli;
+        if !claude || self.fake.is_some() || self.forced_offline() {
+            return None;
+        }
+        let session = super::cli::Session::start(active, model, system, fast);
+        session.ok().map(Arc::new)
+    }
+
     /// Every chat request goes through here. Returns a 2xx reply and the
     /// dialect to read it in (fixtures always answer in OpenRouter's); any
     /// other status comes back as its error, with `Retry-After` read and a

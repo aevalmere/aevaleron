@@ -66,6 +66,24 @@ pub fn plan(job: &Job<'_>, r: &Rendered) -> std::io::Result<Plan> {
 /// `claude -p` with stream-json both ways: the message, images included,
 /// goes in on stdin as one `user` line, and the answer streams out.
 fn claude(job: &Job<'_>, r: &Rendered) -> Plan {
+    let (args, lead) = claude_args(job.model, job.fast, &r.system);
+    Plan {
+        args,
+        stdin: claude_line(lead.as_deref(), &r.parts),
+        env: claude_env(),
+        files: Vec::new(),
+    }
+}
+
+/// What Claude Code is started with besides its arguments.
+pub fn claude_env() -> Vec<(&'static str, OsString)> {
+    vec![("DISABLE_AUTOUPDATER", "1".into())]
+}
+
+/// Claude Code's arguments for answering with no tools, and the system
+/// prompt when it is too long for the command line: it then leads the
+/// first message instead.
+pub fn claude_args(model: &str, fast: bool, system: &str) -> (Vec<OsString>, Option<String>) {
     let mut args = os(&[
         "-p",
         "--verbose",
@@ -85,20 +103,30 @@ fn claude(job: &Job<'_>, r: &Rendered) -> Plan {
         "--tools",
         "",
     ]);
-    if let Some(m) = picked(job.model) {
+    if let Some(m) = picked(model) {
         args.push(format!("--model={m}").into());
     }
-    if job.fast {
+    if fast {
         args.extend(os(&["--effort", "low"]));
     }
-    let mut blocks: Vec<Value> = Vec::new();
-    let system = r.system.trim();
+    let system = system.trim();
     if system.len() > ARG_LIMIT {
-        blocks.push(json!({ "type": "text", "text": system }));
-    } else if !system.is_empty() {
+        return (args, Some(system.to_string()));
+    }
+    if !system.is_empty() {
         args.push(format!("--system-prompt={system}").into());
     }
-    for p in &r.parts {
+    (args, None)
+}
+
+/// One message for Claude Code's stream-json input: `lead` (a system
+/// prompt that did not fit the command line), then the text and images.
+pub fn claude_line(lead: Option<&str>, parts: &[Part]) -> Vec<u8> {
+    let mut blocks: Vec<Value> = Vec::new();
+    if let Some(lead) = lead {
+        blocks.push(json!({ "type": "text", "text": lead }));
+    }
+    for p in parts {
         blocks.push(match p {
             Part::Text(t) => json!({ "type": "text", "text": t }),
             Part::Image(i) => json!({ "type": "image", "source": {
@@ -114,12 +142,7 @@ fn claude(job: &Job<'_>, r: &Rendered) -> Plan {
     });
     let mut stdin = line.to_string().into_bytes();
     stdin.push(b'\n');
-    Plan {
-        args,
-        stdin,
-        env: vec![("DISABLE_AUTOUPDATER", "1".into())],
-        files: Vec::new(),
-    }
+    stdin
 }
 
 /// Each image as `<tag>-<n>.<ext>` in the run's folder.

@@ -23,8 +23,8 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForMonitor;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, WindowFromPoint,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint,
 };
 
 use super::input;
@@ -620,6 +620,36 @@ pub(crate) fn close_cmd(a: &Value) -> DResult<Value> {
     check_cancel()?;
     let ok = unsafe { PostMessageW(hw(h), WM_CLOSE, 0, 0) != 0 };
     Ok(json!({ "ok": ok }))
+}
+
+/// `resizeWindow {handle, width, height}`: the window's outer size in
+/// pixels, its top-left corner where it was. A maximised or minimised
+/// window is restored first, or it would keep its size.
+pub(crate) fn resize_cmd(a: &Value) -> DResult<Value> {
+    let h = parse_handle(a.get("handle"))?;
+    if !is_window(h) {
+        return Err(err("NOT_FOUND", "no such window"));
+    }
+    let h = root(h);
+    refuse_excluded(h)?;
+    refuse_elevated(h)?;
+    let side = |k: &str| {
+        let n = a.get(k).and_then(Value::as_f64).filter(|n| n.is_finite());
+        n.map(|n| (n.round() as i32).clamp(120, 16000))
+    };
+    let (Some(width), Some(height)) = (side("width"), side("height")) else {
+        return Err(err("BAD_ARGS", "resize needs width and height"));
+    };
+    check_cancel()?;
+    // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    const KEEP: u32 = 0x0002 | 0x0004 | 0x0010;
+    let ok = unsafe {
+        if IsIconic(hw(h)) != 0 || IsZoomed(hw(h)) != 0 {
+            ShowWindow(hw(h), 9);
+        }
+        SetWindowPos(hw(h), hw(0), 0, 0, width, height, KEEP) != 0
+    };
+    Ok(json!({ "ok": ok, "width": width, "height": height }))
 }
 
 // ------------------------------------------------------------ refusals

@@ -22,6 +22,7 @@ mod find;
 mod input;
 mod parse;
 mod run;
+mod session;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,7 +33,9 @@ use serde::Serialize;
 use super::provider::Provider;
 
 pub use find::find;
+pub use input::{flat, render, Part};
 pub use run::send;
+pub use session::Session;
 
 /// The model id that sends no `--model`: the CLI's own choice.
 pub const DEFAULT_MODEL: &str = "default";

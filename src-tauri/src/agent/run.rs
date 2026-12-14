@@ -29,6 +29,7 @@ use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::catalogue::{js_number, Kind};
+use crate::llm::cli::Session;
 use crate::llm::client::{Llm, Meta};
 use crate::llm::errors::{friendly_error_for, should_failover, ApiError, ErrorKind};
 use crate::llm::provider::Provider;
@@ -43,7 +44,12 @@ use super::seams::{DeskError, DesktopOps, Emitter};
 use super::tools::{is_pointer_tool, is_read_tool, json_rules, parse_json_turn, rules, tools};
 use super::tools::{Call, JsonTurn};
 
+mod steps;
+
 const MAX_FAILURES: u32 = 3;
+/// How long the arrow gets before a step fires. It glides on by itself;
+/// the step does not wait for it to land.
+const POINT_HEAD_MS: u64 = 90;
 const WALL_MS: u64 = 6 * 60 * 1000;
 const MODEL_TIMEOUT_MS: u64 = 60000;
 /// A native model thinking through a turn can take minutes (B-132).
@@ -259,6 +265,16 @@ struct St {
     similar: Vec<String>,
     asking: Option<oneshot::Sender<String>>,
     plan_wait: Option<oneshot::Sender<()>>,
+    /// Claude Code kept for this task's turns (run/steps.rs), how many of
+    /// `messages` it has been sent, and how much text that came to.
+    session: Option<Arc<Session>>,
+    sent: usize,
+    session_chars: usize,
+    /// Automatic mode's check has a kept process of its own.
+    reviewer: Option<Arc<Session>>,
+    /// `gif_creator`: a recording is on, and its frames as data URLs.
+    recording: bool,
+    frames: Vec<String>,
 }
 
 struct Run {
@@ -352,6 +368,10 @@ struct Outcome {
     image: Option<String>,
     observed: bool,
     failed: bool,
+    /// One of several steps: the window changed and was not read after.
+    stale: bool,
+    /// One of several steps: a window opened, so the rest do not run.
+    halt: bool,
 }
 
 impl Outcome {
@@ -916,6 +936,12 @@ impl Agent {
             similar: Vec::new(),
             asking: None,
             plan_wait: None,
+            session: None,
+            sent: 0,
+            session_chars: 0,
+            reviewer: None,
+            recording: false,
+            frames: Vec::new(),
         };
         let id = a.run_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let run = Arc::new(Run {
@@ -1128,6 +1154,10 @@ impl Ctx {
             s.ended = true;
             s.end_state = state.to_string();
             s.final_text = text.to_string();
+            // The kept Claude Code processes end with the task.
+            s.session = None;
+            s.reviewer = None;
+            s.frames.clear();
             let waits = (s.confirming.take(), s.asking.take(), s.plan_wait.take());
             Some((waits, s.acting))
         });
@@ -1296,7 +1326,8 @@ impl Ctx {
                 }
             }
         }
-        if call.name == "focus_window" || call.name == "close_window" {
+        let on_handle = ["focus_window", "close_window", "resize_window"];
+        if on_handle.contains(&call.name.as_str()) {
             t.window_handle = or_target(&a["handle"]);
         }
         // Typing, Space and Enter press whatever has keyboard focus, so the
@@ -1375,6 +1406,9 @@ impl Ctx {
             (s.task.clone(), said, s.active.clone(), s.model.clone())
         });
         let user = auto::review_prompt(&task, &said, label, &info.t.app, why, value.as_deref());
+        if let Some(text) = self.review_kept(&user).await {
+            return auto::parse_review(&text);
+        }
         let messages = [
             json!({ "role": "system", "content": auto::SYSTEM }),
             json!({ "role": "user", "content": user }),
@@ -1570,8 +1604,16 @@ impl Ctx {
                 if !a["ref"].is_null() {
                     args["ref"] = a["ref"].clone();
                 }
+                if a["depth"].is_number() {
+                    args["depth"] = json!(clamp_or(&a["depth"], 15.0, 1.0, 60.0));
+                }
                 let tree = self.op("readTree", args).await?;
-                let text = redact(&js_string(&tree["text"]));
+                let mut text = redact(&js_string(&tree["text"]));
+                let most = clamp_or(&a["max_chars"], 50_000.0, 500.0, 400_000.0) as usize;
+                if units(&text) > most {
+                    let head = cut(&text, most);
+                    text = format!("{head}\n[cut; read a ref, or pass a smaller depth]");
+                }
                 let text = or_text(text, "(nothing readable)");
                 Ok(Done {
                     text,
@@ -1590,7 +1632,8 @@ impl Ctx {
                 Ok(Done::text(redact(&js_string(&f["text"]))))
             }
             "get_page_text" => {
-                let args = json!({ "windowHandle": read_win, "maxChars": 20000 });
+                let most = clamp_or(&a["max_chars"], 20_000.0, 500.0, 400_000.0);
+                let args = json!({ "windowHandle": read_win, "maxChars": most });
                 let g = self.op("getText", args).await?;
                 let text = redact(&js_string(&g["text"]));
                 let text = or_text(text, "(no text)");
@@ -1604,9 +1647,18 @@ impl Ctx {
                 let args = json!({ "windowHandle": read_win });
                 let shot = self.op("screenshot", args).await?;
                 self.keep_shot(&shot);
+                let image = shot["dataUrl"].as_str().map(str::to_string);
+                let mut text = String::from("Screenshot attached.");
+                if let Some(url) = image.as_deref().filter(|_| a["save_to_disk"] == true) {
+                    let saved = super::media::save_image(url, &super::media::pictures_dir());
+                    text = match saved {
+                        Ok(path) => format!("Screenshot attached. Saved to {}.", path.display()),
+                        Err(e) => format!("Screenshot attached. It could not be saved: {e}."),
+                    };
+                }
                 Ok(Done {
-                    text: "Screenshot attached.".into(),
-                    image: shot["dataUrl"].as_str().map(str::to_string),
+                    text,
+                    image,
                     ..Done::default()
                 })
             }
@@ -1804,14 +1856,18 @@ impl Ctx {
             }
             "open" => {
                 let target = js_string(&a["target"]);
+                let before = self.front().await;
                 if let Err(e) = self.a.host.open_target(target.trim()).await {
                     let message = or_text(e, "could not open it");
                     return Err(DeskError::new("NOT_FOUND", message));
                 }
-                self.wait_or_stop(1500).await;
-                Ok(Done::changed(format!("Opened {}.", quote(&target, 60))))
+                let what = quote(&target, 60);
+                Ok(Done::changed(match self.opened(before).await {
+                    Some(app) => format!("Opened {what}. Now working in {app}."),
+                    None => format!("Opened {what}."),
+                }))
             }
-            other => Err(bad_args(&format!("unknown tool {other}"))),
+            _ => self.dispatch_more(call, &read_win).await,
         }
     }
 
@@ -2037,7 +2093,10 @@ impl Ctx {
         Outcome::text(format!("The user answered: {answer}"))
     }
 
-    async fn execute(&self, call: &Call) -> Outcome {
+    /// One step: checked, asked about where it must be, run, and its effect
+    /// read back. `quiet` is a step with more steps coming after it in the
+    /// same turn: the window is left to settle and is not read.
+    async fn execute_one(&self, call: &Call, quiet: bool) -> Outcome {
         let a = &call.args;
         let plan_index = self.plan_index(a);
         if a.get("__unparsed").is_some() {
@@ -2242,7 +2301,11 @@ impl Ctx {
                 self.row(row);
                 self.set_state("running", json!({}));
                 self.a.host.show_trail(false);
-                return Outcome::text(SKIPPED);
+                // Declined: whatever was to follow it in the same turn
+                // was planned on it having happened.
+                let mut out = Outcome::text(SKIPPED);
+                out.halt = true;
+                return out;
             }
         }
 
@@ -2268,9 +2331,17 @@ impl Ctx {
         let t0 = Instant::now();
         if let Some(p) = info.point.filter(|_| is_pointer_tool(&call.name)) {
             self.a.host.dodge(p).await;
-            // The arrow arrives first, then the action fires: the user
-            // always sees where it acted, Invoke included.
-            self.a.host.point_at(p, &label).await;
+            // The arrow sets off first and the action fires behind it: the
+            // user sees where it acted, Invoke included, and the step does
+            // not stand still for the quarter second the glide takes.
+            let host = self.a.host.clone();
+            let said = label.clone();
+            let glide = self
+                .a
+                .rt
+                .spawn(async move { host.point_at(p, &said).await });
+            let head = Duration::from_millis(POINT_HEAD_MS);
+            let _ = tokio::time::timeout(head, glide).await;
         }
         if self.ended() {
             return Outcome::text("Stopped.");
@@ -2319,6 +2390,7 @@ impl Ctx {
                 s.acted = true;
                 s.acts_done += 1;
             });
+            self.keep_frame().await;
         }
         if self.ended() {
             return Outcome::text("Stopped.");
@@ -2333,9 +2405,23 @@ impl Ctx {
             summary: None,
             image: res.image.clone(),
             observed: res.changed || res.observed,
-            failed: false,
+            ..Outcome::default()
         };
-        if res.changed {
+        if res.changed && quiet {
+            // More steps follow in this turn: the window settles and is not
+            // read. A window that opened is the one thing those steps were
+            // chosen without, so it is read and they do not run.
+            let target = self.target();
+            self.settle(&target).await;
+            let (pop_text, pop_summary) = self.popups(before.as_ref(), &target).await;
+            out.observed = false;
+            out.stale = true;
+            if !pop_text.is_empty() {
+                out.text = format!("{}{pop_text}", res.text);
+                out.summary = Some(format!("{}{pop_summary}", res.text));
+                out.halt = true;
+            }
+        } else if res.changed {
             let target = self.target();
             self.settle(&target).await;
             let o = self.observe(&target, false).await;
@@ -2368,6 +2454,7 @@ impl Ctx {
             image: o.image,
             observed: true,
             failed: true,
+            ..Outcome::default()
         }
     }
 
@@ -2402,6 +2489,9 @@ impl Ctx {
     }
 
     async fn try_model(&self, model: &str) -> Result<Turn, ApiError> {
+        if let Some(turn) = self.try_session().await {
+            return turn;
+        }
         let (active, use_tools) = self.st(|s| (s.active.clone(), s.use_tools));
         let task = self.st(|s| s.task.clone());
         let messages = self.st(|s| wire_messages(&s.messages));
@@ -2562,6 +2652,8 @@ height={h} (physical pixels)."
 
     async fn run_loop(&self) {
         self.set_state("planning", json!({}));
+        // Claude Code starts now and boots while the screen is read.
+        self.warm();
         self.a.host.frame(true);
         let thinking = json!({
             "kind": "thinking",
@@ -3641,6 +3733,128 @@ mod tests {
         let bodies = bodies.join("\n");
         assert!(!bodies.contains("hunter2"));
         assert!(bodies.contains('\u{2022}'));
+    }
+
+    /// Whole reads of the window (not the one-node reads `settle` makes).
+    fn window_reads(d: &FakeDesktop) -> usize {
+        let calls = d.calls.lock();
+        let whole = |(m, a): &&(String, Value)| {
+            m == "readTree" && a["filter"] == "interactive" && a["maxNodes"].is_null()
+        };
+        calls.iter().filter(whole).count()
+    }
+
+    fn typed(d: &FakeDesktop) -> Vec<String> {
+        let calls = d.calls.lock();
+        let texts = calls.iter().filter(|(m, _)| m == "type");
+        texts.map(|(_, a)| js_string(&a["text"])).collect()
+    }
+
+    /// Three steps in one turn: all three run, and the window is read once
+    /// after the last instead of after each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_runs_its_steps_and_reads_the_window_once() {
+        let step = |t: &str| json!({ "tool": "type", "text": t, "consequential": false });
+        let batch = json!({ "name": "batch", "args": {
+            "actions": [step("a"), step("b"), step("c")],
+        } });
+        let d = notepad_desktop();
+        let fixture = script("type three", &[batch], "Typed them.");
+        let (agent, host) = agent_with(d.clone(), vec![fixture]);
+        agent.start(opts("type three"));
+        let done = finished(&agent, &host, true).await;
+        assert_eq!(done["state"], "done");
+        assert_eq!(typed(&d), ["a", "b", "c"]);
+        // The opening read, and one after the batch.
+        assert_eq!(window_reads(&d), 2);
+        assert_eq!(done["steps"], 2);
+        let rows = done["rows"].as_array().cloned().unwrap_or_default();
+        let acts = rows.iter().filter(|r| r["kind"] == "action");
+        assert_eq!(acts.count(), 3);
+        assert!(host.events.last("agent:confirm-request").is_none());
+    }
+
+    /// A step that fails ends the batch: what follows it does not run, and
+    /// the model gets a fresh read of the window with the failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_step_ends_the_batch() {
+        let step = |t: &str| json!({ "tool": "type", "text": t, "consequential": false });
+        let click =
+            json!({ "tool": "left_click", "coordinate": [500, 500], "consequential": false });
+        let batch = json!({ "name": "batch", "args": {
+            "actions": [step("a"), click, step("never")],
+        } });
+        let d = notepad_desktop();
+        let fixture = script("fail midway", &[batch], "Stopped there.");
+        let fake = Arc::new(Fake::from_fixtures(vec![fixture]));
+        let mut llm = Llm::new(Arc::new(NoNet), Some(fake.clone()));
+        llm.set_offline(false);
+        let host = Arc::new(Host::default());
+        let agent = Agent::new(d.clone(), Arc::new(llm), host.clone(), Handle::current());
+        let mut o = opts("fail midway");
+        o.region = Some(json!({ "x": 0, "y": 0, "width": 100, "height": 100 }));
+        agent.start(o);
+        let done = finished(&agent, &host, true).await;
+        assert_eq!(done["state"], "done");
+        // The click falls outside the area the person chose.
+        assert_eq!(typed(&d), ["a"]);
+        assert!(!d.methods().contains(&"click".to_string()));
+        assert_eq!(window_reads(&d), 2);
+        let bodies: Vec<String> = fake.requests().into_iter().map(|r| r.body).collect();
+        let last = bodies.last().cloned().unwrap_or_default();
+        assert!(last.contains("3. type: Not executed"), "{last}");
+        assert!(last.contains("Untitled - Notepad"));
+    }
+
+    /// A batch inside a batch, or a tool that is not one, runs nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_batch_runs_nothing() {
+        let inner = json!({ "tool": "batch", "actions": [] });
+        let step = json!({ "tool": "type", "text": "a", "consequential": false });
+        let batch = json!({ "name": "batch", "args": { "actions": [step, inner] } });
+        let d = notepad_desktop();
+        let fixture = script("nested", &[batch], "Gave up.");
+        let (agent, host) = agent_with(d.clone(), vec![fixture]);
+        agent.start(opts("nested"));
+        finished(&agent, &host, true).await;
+        assert!(typed(&d).is_empty());
+    }
+
+    /// `navigate` in a browser is the address bar's own keys, each one a
+    /// step the gate reads; anywhere else the link opens the usual way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn navigate_uses_the_address_bar_in_a_browser() {
+        let go = json!({ "name": "navigate", "args": {
+            "url": "example.com", "consequential": false,
+        } });
+        let d = notepad_desktop();
+        let w = json!({ "handle": "0x1", "title": "New Tab - Google Chrome",
+            "process": "chrome.exe", "pid": 5, "className": "Chrome_WidgetWin_1",
+            "isForeground": true, "rect": { "x": 0, "y": 0, "width": 800, "height": 600 } });
+        d.reply("foregroundWindow", w.clone());
+        d.reply("listWindows", json!([w]));
+        let fixture = script("go there", std::slice::from_ref(&go), "There.");
+        let (agent, host) = agent_with(d.clone(), vec![fixture]);
+        agent.start(opts("go there"));
+        finished(&agent, &host, true).await;
+        let keys: Vec<String> = {
+            let calls = d.calls.lock();
+            let pressed = calls.iter().filter(|(m, _)| m == "key");
+            pressed.map(|(_, a)| js_string(&a["keys"])).collect()
+        };
+        assert_eq!(keys, ["ctrl+l", "enter"]);
+        assert_eq!(typed(&d), ["example.com"]);
+        assert!(host.opened.lock().is_empty());
+        // A shortcut and an Enter in a browser both ask.
+        assert!(host.events.last("agent:confirm-request").is_some());
+
+        let d = notepad_desktop();
+        let fixture = script("go there", &[go], "There.");
+        let (agent, host) = agent_with(d.clone(), vec![fixture]);
+        agent.start(opts("go there"));
+        finished(&agent, &host, true).await;
+        assert_eq!(*host.opened.lock(), ["https://example.com"]);
+        assert!(!d.methods().contains(&"key".to_string()));
     }
 
     /// The failed rows say why; the last word is what to do about it.

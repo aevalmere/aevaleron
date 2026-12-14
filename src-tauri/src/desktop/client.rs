@@ -623,6 +623,17 @@ impl Desktop {
             .await
     }
 
+    pub async fn resize_window(
+        self: &Arc<Self>,
+        handle: &Value,
+        width: f64,
+        height: f64,
+    ) -> DResult<Value> {
+        let handle = arg_window(Some(handle));
+        let args = json!({ "handle": handle, "width": width, "height": height });
+        self.op("resizeWindow", args).await
+    }
+
     pub async fn monitors(self: &Arc<Self>) -> DResult<Value> {
         let list = self.op("monitors", json!({})).await?;
         Ok(Value::Array(

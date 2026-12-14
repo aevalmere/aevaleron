@@ -35,6 +35,8 @@ pub struct Decoder {
     /// Text arrived as deltas, so a whole message repeats it.
     saw_delta: bool,
     any_text: bool,
+    /// Claude Code: tokens in and out of the message being streamed.
+    tokens: (u64, u64),
     /// Codex: how much of each `agent_message` item was already handed on.
     items: HashMap<String, usize>,
     /// Errors the CLI reported along the way that did not end the run, for
@@ -66,6 +68,7 @@ impl Decoder {
             provider,
             saw_delta: false,
             any_text: false,
+            tokens: (0, 0),
             items: HashMap::new(),
             notes: Vec::new(),
         }
@@ -102,6 +105,24 @@ impl Decoder {
                     return text
                         .map(|t| vec![Event::Text(t.to_string())])
                         .unwrap_or_default();
+                }
+                match e["type"].as_str().unwrap_or_default() {
+                    "message_start" => {
+                        let u = &e["message"]["usage"];
+                        self.tokens.0 = count(&u["input_tokens"])
+                            + count(&u["cache_creation_input_tokens"])
+                            + count(&u["cache_read_input_tokens"]);
+                    }
+                    "message_delta" => self.tokens.1 = count(&e["usage"]["output_tokens"]),
+                    // The model has finished its message. With no tools a
+                    // turn is one message, so the answer is whole here: the
+                    // `result` line comes a second or two later, after the
+                    // CLI's own end-of-turn work, and nothing waits for it.
+                    "message_stop" if self.saw_delta => {
+                        let (p, c) = self.tokens;
+                        return vec![Event::Usage(p, c), Event::Done];
+                    }
+                    _ => {}
                 }
                 Vec::new()
             }
@@ -296,6 +317,17 @@ mod tests {
         assert_eq!(text(&run(Provider::ClaudeCli, &lines)), "Hi");
         let only = [r#"{"type":"result","subtype":"success","result":"Just this"}"#];
         assert_eq!(text(&run(Provider::ClaudeCli, &only)), "Just this");
+        // The answer is whole when the model's message stops, before the
+        // CLI's own `result` line.
+        let early = [
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":20}}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Yes"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+        ];
+        let ev = run(Provider::ClaudeCli, &early);
+        assert_eq!(text(&ev), "Yes");
+        assert_eq!(ev[ev.len() - 2..], [Event::Usage(24, 7), Event::Done]);
     }
 
     #[test]

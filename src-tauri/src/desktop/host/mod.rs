@@ -293,6 +293,7 @@ fn dispatch(op: &str, a: Value) -> DResult<Value> {
         "monitors" => Ok(wins::monitors()),
         "focusWindow" => wins::focus_cmd(&a),
         "closeWindow" => wins::close_cmd(&a),
+        "resizeWindow" => wins::resize_cmd(&a),
         "windowStates" => wins::window_states(&a),
         "readTree" => uia::tree(&a),
         "getText" => uia::get_text(a),

@@ -65,6 +65,8 @@ raw-window-handle = "0.6"
 fast_image_resize = "5"
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.6"
+# The agent's recordings (gif_creator).
+gif = "0.13"
 unicode-normalization = "0.1"
 # ---- end ----
 

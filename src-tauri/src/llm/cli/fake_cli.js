@@ -144,7 +144,62 @@ function main(input) {
   return answer(['Hel', 'lo']);
 }
 
-if (argv[0] === '--version') {
+// Claude Code kept for several messages (models `kept`, `kept-login`,
+// `kept-dies`): each line on stdin is one message, answered up to the
+// model's message_stop. Like the real CLI, a turn's `result` line comes
+// late: here, when the next message arrives or stdin ends.
+function kept() {
+  const mode = modelArg();
+  let n = 0;
+  let buf = '';
+  let owed = false;
+  const settle = () => {
+    if (!owed) return;
+    owed = false;
+    out({ type: 'system', subtype: 'post_turn_summary' });
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'an earlier turn' });
+  };
+  const turn = (line) => {
+    settle();
+    n += 1;
+    let said = 'unreadable';
+    try {
+      const blocks = JSON.parse(line).message.content;
+      said = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('|');
+    } catch (e) {
+      // Left as it is.
+    }
+    out({ type: 'system', subtype: 'init', tools: [] });
+    if (mode === 'kept-login') {
+      const why = 'Invalid API key · Please run /login';
+      out({ type: 'assistant', message: { content: [{ type: 'text', text: why }] }, error: 'authentication_failed' });
+      out({ type: 'result', subtype: 'success', is_error: true, result: why });
+      return;
+    }
+    if (mode === 'kept-dies' && n === 2) process.exit(3);
+    out({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 3, cache_read_input_tokens: 10 * n } } } });
+    delta(`turn ${n}: `);
+    delta(said);
+    out({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } } });
+    out({ type: 'stream_event', event: { type: 'message_stop' } });
+    owed = true;
+  };
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      if (line.trim()) turn(line);
+    }
+  });
+  process.stdin.on('end', settle);
+}
+
+if (flavour === 'claude' && modelArg().startsWith('kept')) {
+  kept();
+} else if (argv[0] === '--version') {
   process.stdout.write('9.8.7 (Fake CLI)\n');
 } else if (argv[0] === 'auth' && argv[1] === 'status') {
   process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }) + '\n');

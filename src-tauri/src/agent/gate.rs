@@ -414,7 +414,7 @@ fn states_of(n: &Value) -> Vec<&str> {
     list.iter().filter_map(Value::as_str).collect()
 }
 
-fn has_state(n: &Value, state: &str) -> bool {
+pub fn has_state(n: &Value, state: &str) -> bool {
     states_of(n).contains(&state)
 }
 
@@ -998,6 +998,9 @@ async fn gate_inner(name: &str, a: &Value, info: &Touches, env: &GateEnv<'_>) ->
     }
     if name == "close_window" {
         why.add(format!("it closes {app_name}; {UNSAVED}"));
+    }
+    if name == "file_upload" {
+        why.add(format!("it gives files from this PC to {app_name}"));
     }
 
     if env.every {
