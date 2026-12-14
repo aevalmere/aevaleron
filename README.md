@@ -1,6 +1,6 @@
 # Aevaleron
 
-**One shortcut, and your PC answers back.** Press `Ctrl+Alt+Space` in any app and type. Aevaleron sees what is on your screen, so you can ask about it, find things in it, or hand it the task and watch it work.
+**One shortcut, and your PC answers back.** Press `Alt+.` in any app and type. Aevaleron sees what is on your screen, so you can ask about it, find things in it, or hand it the task and watch it work.
 
 [![Download Aevaleron for Windows](https://img.shields.io/badge/Download-Aevaleron%20for%20Windows-0a84ff?style=for-the-badge)](https://github.com/aevalmere/aevaleron/releases/latest/download/Aevaleron-Setup.exe)
 
@@ -31,7 +31,7 @@ Aevaleron was called AevalBuddy before version 2. Installing it over AevalBuddy 
 2. **If Windows says "Windows protected your PC"**, click **More info**, then **Run anyway**. That screen appears for any installer that has not paid for a code-signing certificate; it is not a virus warning. Your browser may also say the file is not commonly downloaded: choose **Keep**.
 3. **Paste an API key.** A pointer walks you to the settings panel. Get a key free at [openrouter.ai/keys](https://openrouter.ai/keys); the default models cost nothing, so you do not need to add credit. Copy the key and Settings offers to use it. Free models also need **Free model publication** on at [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy), which lets their providers keep and train on what they receive, your screen included.
 
-Then press `Ctrl+Alt+Space` and type. Aevaleron starts with Windows from then on (turn that off in Settings, General). There is no window in the taskbar; the tray icon by the clock is how you find Aevaleron again.
+Then press `Alt+.` and type. Aevaleron starts with Windows from then on (turn that off in Settings, General). There is no window in the taskbar; the tray icon by the clock is how you find Aevaleron again.
 
 It updates itself from then on. To remove it: Windows Settings, Apps, Installed apps, Aevaleron, Uninstall.
 
@@ -45,7 +45,7 @@ Do), and you can settle it yourself.
 
 | In the bar | Action |
 | --- | --- |
-| `Ctrl+Alt+Space` | Open the bar, from any app |
+| `Alt+.` | Open the bar, from any app (press it again to put the bar and its answers away) |
 | `?` at the start | Ask, whatever the words look like |
 | `/` at the start | Find on screen; `//` for exact words only |
 | `>` at the start | Do it as a task on your computer |

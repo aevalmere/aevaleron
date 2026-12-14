@@ -69,6 +69,11 @@ pub const MAX_W: i64 = 900;
 /// The bar's width on a new profile (D-16); a stored width is kept.
 pub const DEFAULT_INPUT_WIDTH: i64 = 600;
 const SHORTCUTS_VERSION: i64 = 2;
+/// The bar's own shortcut moved from Ctrl+Alt+Space (which the Claude app
+/// also takes) to Alt+.: a profile still on the old default moves with it.
+const BAR_CHORD_VERSION: i64 = 1;
+pub const BAR_CHORD: &str = "Alt+.";
+const OLD_BAR_CHORD: &str = "Ctrl+Alt+Space";
 const API_KEYS_VERSION: i64 = 1;
 const INPUT_HISTORY_MAX: usize = 50;
 
@@ -98,7 +103,7 @@ pub const ACTIONS: [&str; 5] = [
 
 pub fn default_shortcuts() -> Map<String, Value> {
     let mut m = Map::new();
-    m.insert("captureQuery".into(), json!("Ctrl+Alt+Space"));
+    m.insert("captureQuery".into(), json!(BAR_CHORD));
     for k in &ACTIONS[1..] {
         m.insert((*k).into(), json!(""));
     }
@@ -574,6 +579,17 @@ impl Store {
             let mut d = self.data.lock();
             d.insert("shortcuts".into(), Value::Object(saved));
             d.insert("shortcutsVersion".into(), json!(SHORTCUTS_VERSION));
+        }
+        // Missing reads as NaN, which is never below anything: ask the
+        // other way round so a profile without the key migrates.
+        if !(js_number(self.raw("barChordVersion").as_ref()) >= BAR_CHORD_VERSION as f64) {
+            let mut d = self.data.lock();
+            if let Some(Value::Object(sc)) = d.get_mut("shortcuts") {
+                if sc.get("captureQuery").and_then(Value::as_str) == Some(OLD_BAR_CHORD) {
+                    sc.insert("captureQuery".into(), json!(BAR_CHORD));
+                }
+            }
+            d.insert("barChordVersion".into(), json!(BAR_CHORD_VERSION));
         }
         {
             let mut d = self.data.lock();
@@ -1248,7 +1264,7 @@ mod tests {
         assert_eq!(keys[2], "model");
         assert_eq!(f["shortcutsVersion"], 2);
         assert_eq!(s.get_model(), DEFAULT_MODEL);
-        assert_eq!(s.shortcut("captureQuery"), "Ctrl+Alt+Space");
+        assert_eq!(s.shortcut("captureQuery"), "Alt+.");
         assert_eq!(s.get_glass_intensity(), DEFAULT_GLASS_INTENSITY);
         assert!(!s.get_has_sent_first_request());
         // D-16: a new profile's bar is 600 px wide.
@@ -1315,6 +1331,34 @@ mod tests {
     }
 
     #[test]
+    fn the_old_bar_default_moves_to_alt_period_and_a_chosen_one_stays() {
+        let dir = temp("bar-chord");
+        fs::write(
+            dir.join("aevaleron.json"),
+            r#"{"shortcutsVersion":2,"shortcuts":{"captureQuery":"Ctrl+Alt+Space","captureRegion":"Ctrl+Alt+R"}}"#,
+        )
+        .unwrap();
+        let s = open(&dir);
+        assert_eq!(s.shortcut("captureQuery"), "Alt+.");
+        assert_eq!(s.shortcut("captureRegion"), "Ctrl+Alt+R");
+        assert_eq!(file(&dir)["barChordVersion"], 1);
+
+        let dir = temp("bar-chord-chosen");
+        fs::write(
+            dir.join("aevaleron.json"),
+            r#"{"shortcutsVersion":2,"shortcuts":{"captureQuery":"Ctrl+Shift+K"}}"#,
+        )
+        .unwrap();
+        assert_eq!(open(&dir).shortcut("captureQuery"), "Ctrl+Shift+K");
+
+        // Moving back to Ctrl+Alt+Space later is the person's choice and stays.
+        let s = open(&dir);
+        s.set_shortcut("captureQuery", "Ctrl+Alt+Space");
+        drop(s);
+        assert_eq!(open(&dir).shortcut("captureQuery"), "Ctrl+Alt+Space");
+    }
+
+    #[test]
     fn v2_shortcut_migration() {
         let dir = temp("migrate");
         fs::write(
@@ -1323,7 +1367,7 @@ mod tests {
         )
         .unwrap();
         let s = open(&dir);
-        assert_eq!(s.shortcut("captureQuery"), "Ctrl+Alt+Space");
+        assert_eq!(s.shortcut("captureQuery"), "Alt+.");
         assert_eq!(s.shortcut("captureRegion"), "Ctrl+Alt+R");
         assert_eq!(s.shortcut("agentTask"), "");
         let f = file(&dir);
@@ -1345,7 +1389,7 @@ mod tests {
         let s = open(&dir);
         assert_eq!(s.get_input_width(), 700);
         assert!(!s.get_shortcuts().contains_key("findOnScreen"));
-        assert_eq!(s.shortcut("captureQuery"), "Ctrl+Alt+Space");
+        assert_eq!(s.shortcut("captureQuery"), "Alt+.");
         let f = file(&dir);
         for k in FIND_KEYS {
             assert!(!f.contains_key(k), "{k}");

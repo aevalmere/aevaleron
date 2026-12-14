@@ -953,7 +953,7 @@ mod tests {
             now: 0,
         });
         assert_eq!(items[0].accelerator.as_deref(), Some("Esc"));
-        assert_eq!(items[2].accelerator.as_deref(), Some("Ctrl+Alt+Space"));
+        assert_eq!(items[2].accelerator.as_deref(), Some("Alt+."));
         assert_eq!(items[3].accelerator, None);
     }
 
@@ -1107,7 +1107,7 @@ mod tests {
             tooltip(&json!({}), true, &s),
             "Aevaleron is using your computer · Esc to stop"
         );
-        assert_eq!(tooltip(&json!({}), false, &s), "Aevaleron · Ctrl+Alt+Space");
+        assert_eq!(tooltip(&json!({}), false, &s), "Aevaleron · Alt+.");
         assert_eq!(tooltip(&json!({}), false, &Map::new()), "Aevaleron");
     }
 

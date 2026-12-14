@@ -30,7 +30,7 @@ use crate::{autostart, crash, history, hotkeys, paths, store, updater};
 
 const SECOND: Duration = Duration::from_secs(1);
 const AUMID: &str = "com.aevaleron.app";
-const MAIN_CHORD: &str = "Ctrl+Alt+Space";
+const MAIN_CHORD: &str = "Alt+.";
 const ACTIONS: [&str; 4] = [
     "captureQuery",
     "captureRegion",
@@ -477,7 +477,7 @@ fn tray_data(cx: &Cx) {
     let want = [
         "Aevaleron · 9.9.9 is ready, restart to update",
         "Aevaleron is using your computer · Esc to stop",
-        "Aevaleron · Ctrl+Alt+Space",
+        "Aevaleron · Alt+.",
         "Aevaleron",
     ];
     cx.must("trayTooltip", tips == want, tips.join(" | "));
