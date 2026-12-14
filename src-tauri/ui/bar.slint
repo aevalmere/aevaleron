@@ -184,9 +184,25 @@ export component BarWindow inherits Window {
     panel := Rectangle {
       visible: root.mode == "panel";
       x: 0;
-      y: 0;
+      y: 6px;
+      opacity: 0;
       width: root.width;
       height: col.preferred-height;
+
+      // The bar arrives: a quick fade as it settles the last few pixels
+      // into place. It leaves at once, so the folded frame is an empty one.
+      states [
+          open when root.mode == "panel": {
+              y: 0px;
+              opacity: 1;
+              in {
+                  animate y, opacity {
+                      duration: Theme.reduced-motion ? 0ms : 160ms;
+                      easing: cubic-bezier(0.32, 0.72, 0, 1);
+                  }
+              }
+          }
+      ]
 
       col := VerticalLayout {
         spacing: Theme.sp-2;

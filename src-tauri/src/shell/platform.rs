@@ -48,7 +48,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IsWindow,
     IsWindowVisible, IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
     PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, IDC_ARROW, MSG, WNDCLASSEXW,
+    TranslateMessage, UpdateLayeredWindowIndirect, IDC_ARROW, MSG, UPDATELAYEREDWINDOWINFO,
+    WNDCLASSEXW,
 };
 
 use super::Result as ShellResult;
@@ -398,6 +399,10 @@ pub struct Win {
     size: Cell<slint::PhysicalSize>,
     scale: Cell<f32>,
     dirty: Cell<bool>,
+    /// The next frame repaints and presents the whole surface: a new DIB
+    /// holds nothing yet, and a layered window's first update must cover
+    /// all of it. Every other frame repaints and presents only what changed.
+    full_next: Cell<bool>,
     surface: RefCell<Option<Surface>>,
     tracking: Cell<bool>,
     buttons: Cell<u8>,
@@ -592,13 +597,19 @@ fn create_adapter() -> std::result::Result<Rc<Win>, PlatformError> {
         let adapter: Weak<dyn WindowAdapter> = weak.clone();
         Win {
             window: slint::Window::new(adapter),
-            renderer: SoftwareRenderer::new_with_repaint_buffer_type(RepaintBufferType::NewBuffer),
+            // The DIB keeps the last frame, so Slint repaints only what
+            // changed: a pointer gliding over a display-sized overlay costs
+            // its own few pixels, not the whole screen, every frame.
+            renderer: SoftwareRenderer::new_with_repaint_buffer_type(
+                RepaintBufferType::ReusedBuffer,
+            ),
             hwnd: Cell::new(hwnd),
             label: spec.label.clone(),
             layered: spec.layered,
             size: Cell::new(size),
             scale: Cell::new(scale),
             dirty: Cell::new(true),
+            full_next: Cell::new(true),
             surface: RefCell::new(None),
             tracking: Cell::new(false),
             buttons: Cell::new(0),
@@ -738,21 +749,56 @@ impl Win {
         let mut surf = self.surface.borrow_mut();
         if surf.as_ref().map(|s| (s.w, s.h)) != Some((w as i32, h as i32)) {
             *surf = Surface::new(w as i32, h as i32);
+            self.full_next.set(true);
         }
         let Some(s) = surf.as_ref() else {
             return;
         };
+        let full = self.full_next.replace(false);
+        if full {
+            // A fresh DIB: paint all of it once, then go back to repainting
+            // only what changed.
+            self.renderer
+                .set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+        }
         // Slint draws straight into the DIB the OS reads: one frame in
         // memory per window, not two, and no copy.
         // SAFETY: the DIB holds w*h 32-bit pixels, and Bgra is one u32.
         let out = unsafe { std::slice::from_raw_parts_mut(s.bits.cast::<Bgra>(), w * h) };
-        self.renderer.render(out, w);
+        let region = self.renderer.render(out, w);
+        if full {
+            self.renderer
+                .set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+        }
         // A resize from another thread since the size was read: draw again
         // at the new size rather than put the old one back.
         if client_size(hwnd) != size {
             self.dirty.set(true);
+            self.full_next.set(true);
             return;
         }
+        // What to hand the OS: the whole surface, or the box round what
+        // was repainted (nothing at all when nothing changed).
+        let rect = if full {
+            RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            }
+        } else {
+            let o = region.bounding_box_origin();
+            let z = region.bounding_box_size();
+            if z.width == 0 || z.height == 0 {
+                return;
+            }
+            RECT {
+                left: o.x.max(0),
+                top: o.y.max(0),
+                right: (o.x + z.width as i32).min(w as i32),
+                bottom: (o.y + z.height as i32).min(h as i32),
+            }
+        };
         if self.layered {
             let sz = SIZE {
                 cx: w as i32,
@@ -765,25 +811,34 @@ impl Win {
                 SourceConstantAlpha: 255,
                 AlphaFormat: 1,
             };
-            // SAFETY: a layered window of ours and a DC holding a w*h DIB.
-            unsafe {
-                UpdateLayeredWindow(
-                    hw(hwnd),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &sz,
-                    s.dc,
-                    &origin,
-                    0,
-                    &blend,
-                    c::ULW_ALPHA,
-                )
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: std::ptr::null_mut(),
+                pptDst: std::ptr::null(),
+                psize: &sz,
+                hdcSrc: s.dc,
+                pptSrc: &origin,
+                crKey: 0,
+                pblend: &blend,
+                dwFlags: c::ULW_ALPHA,
+                prcDirty: &rect,
             };
+            // SAFETY: a layered window of ours, a DC holding a w*h DIB, and
+            // a dirty rectangle inside it.
+            let ok = unsafe { UpdateLayeredWindowIndirect(hw(hwnd), &info) };
+            if ok == 0 {
+                // Refused (a first update that was not whole): the next
+                // frame sends everything.
+                self.dirty.set(true);
+                self.full_next.set(true);
+            }
         } else {
+            let (x, y) = (rect.left, rect.top);
+            let (rw, rh) = (rect.right - rect.left, rect.bottom - rect.top);
             // SAFETY: our window's DC, released at once.
             unsafe {
                 let dc = GetDC(hw(hwnd));
-                BitBlt(dc, 0, 0, w as i32, h as i32, s.dc, 0, 0, c::SRCCOPY);
+                BitBlt(dc, x, y, rw, rh, s.dc, x, y, c::SRCCOPY);
                 ReleaseDC(hw(hwnd), dc);
             }
         }
@@ -802,6 +857,7 @@ impl Win {
     fn release(&self) {
         *self.surface.borrow_mut() = None;
         self.dirty.set(true);
+        self.full_next.set(true);
     }
 
     fn paint(&self) {
