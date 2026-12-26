@@ -18,6 +18,7 @@
 //! - `"section"`: `"list"`, `"empty"` or `"confirm"` (string).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -25,20 +26,47 @@ use chrono::TimeZone;
 use serde_json::{json, Value};
 use slint::{Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
+#[cfg(test)]
+use super::markdown::PREVIEW_FROM;
 use super::{bridge, HistRow, HistoryWindow};
 use crate::shell::platform::{self, KeyPress};
 
 const MIN: f64 = 60_000.0;
 
+/// A row's and a day heading's height, and the title bar's, at the normal
+/// text size (ui/history.slint).
+const ROW_H: f32 = 78.0;
+const HEAD_H: f32 = 40.0;
+const TITLE_H: f32 = 52.0;
+/// The search: its field, and the gap under it (which does not scale).
+const SEARCH_H: f32 = 40.0;
+const SEARCH_GAP: f32 = 12.0;
 /// The answer's opening as words: markdown marks (`**`, `#`, list
-/// numbers) are not shown in the list.
+/// numbers) are not shown in the list. Only the opening is read, however
+/// long the answer is.
 fn plain_reply(raw: &str) -> String {
-    let words: Vec<String> = super::markdown::lines(raw)
-        .iter()
-        .map(super::markdown::plain)
-        .filter(|t| !t.trim().is_empty())
-        .collect();
-    words.join(" ")
+    // The same words the store may send as a row's `preview`.
+    super::markdown::preview(raw)
+}
+
+/// The line a row shows under its question: the store's own plain
+/// `preview` when it sends one, else the answer's opening, worked out once
+/// per conversation and kept (`kept`: id to the reply it was made from and
+/// the line), so a redraw of a long list parses nothing.
+fn preview_of(e: &Value, kept: &mut HashMap<String, (String, String)>) -> String {
+    let stored = str_of(e, "preview");
+    if !stored.is_empty() {
+        return stored;
+    }
+    let (id, raw) = (id_of(e), str_of(e, "reply"));
+    if let Some((from, line)) = kept.get(&id) {
+        if *from == raw {
+            return line.clone();
+        }
+    }
+    let line = plain_reply(&raw);
+    kept.insert(id, (raw, line.clone()));
+    line
 }
 const HOUR: f64 = 60.0 * MIN;
 const DAY: f64 = 24.0 * HOUR;
@@ -59,6 +87,8 @@ struct State {
     mark: i32,
     /// Conversation ids of the shown rows, None for a heading.
     shown: Vec<Option<String>>,
+    /// The preview line of each conversation seen (`preview_of`).
+    previews: HashMap<String, (String, String)>,
 }
 
 pub struct HistoryPage {
@@ -77,6 +107,8 @@ pub struct HistoryPage {
 impl HistoryPage {
     pub fn new(label: &str, spec: platform::Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, HistoryWindow::new)?;
+        // glass lane: this window's GlassSurfaces get their plates.
+        super::glass::attach(&ui, hwnd);
         let model = Rc::new(VecModel::<HistRow>::default());
         ui.set_rows(ModelRc::from(model.clone()));
         let page = Rc::new_cyclic(|me| HistoryPage {
@@ -255,7 +287,7 @@ impl HistoryPage {
                 header: false,
                 id: id_of(e).into(),
                 title: str_of(e, "title").into(),
-                reply: plain_reply(&str_of(e, "reply")).into(),
+                reply: preview_of(e, &mut st.previews).into(),
                 meta: meta.into(),
             });
             ids.push(Some(id_of(e)));
@@ -275,8 +307,7 @@ impl HistoryPage {
         } else if !st.enabled {
             "History is off, so nothing is being saved. Turn it on in Settings, Privacy.".into()
         } else {
-            "Conversations you have will be listed here. Nothing is saved until you ask something."
-                .into()
+            "Your conversations show up here after you ask something.".into()
         };
         self.ui.set_empty_text(empty.into());
         self.ui
@@ -534,7 +565,7 @@ impl HistoryPage {
         };
         let st = self.st.borrow();
         let s = self.scale.get();
-        let (head, row) = (36.0 * s, 68.0 * s);
+        let (head, row) = (HEAD_H * s, ROW_H * s);
         let y: f32 = st
             .shown
             .iter()
@@ -790,14 +821,19 @@ impl HistoryPage {
             st.shown
                 .iter()
                 .take(mark.max(0) as usize)
-                .map(|r| if r.is_some() { 68.0 * s } else { 36.0 * s })
+                .map(|r| if r.is_some() { ROW_H * s } else { HEAD_H * s })
                 .sum()
         };
-        // Under the title and the search, less what is scrolled away.
-        let top = 48.0 + 48.0 * s + y + 34.0 * s;
-        let list_top = 48.0 + 48.0 * s;
-        let clamped = top.clamp(list_top, list_top + self.ui.get_list_height());
-        self.open_menu(&id, 40.0, clamped);
+        // Under the title and the search, half-way down the row.
+        let list_top = TITLE_H + SEARCH_H * s + SEARCH_GAP;
+        let at = menu_top(
+            list_top,
+            y,
+            ROW_H * s,
+            self.ui.get_list_scroll(),
+            self.ui.get_list_height(),
+        );
+        self.open_menu(&id, 40.0, at);
         true
     }
 
@@ -865,6 +901,14 @@ impl super::Page for HistoryPage {
             crate::history::get().remove(&id);
         }
     }
+}
+
+/// Where the row menu opens from the keyboard, in the window: half-way
+/// down its row as the row is drawn now (the list may be scrolled), and
+/// never outside the list.
+fn menu_top(list_top: f32, row_y: f32, row_h: f32, scroll: f32, list_h: f32) -> f32 {
+    let mid = list_top + row_y - scroll + row_h / 2.0;
+    mid.clamp(list_top, list_top + list_h.max(0.0))
 }
 
 fn refused(r: &Result<Value, String>) -> bool {
@@ -949,4 +993,46 @@ fn when(at: f64, now: f64) -> String {
         return d.format("%H:%M").to_string();
     }
     d.format("%-d %b").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keyboard_menu_opens_beside_the_row_as_it_is_drawn() {
+        // The top of the list, nothing scrolled: half-way down the row.
+        assert_eq!(menu_top(104.0, 40.0, 78.0, 0.0, 400.0), 104.0 + 40.0 + 39.0);
+        // The same row with the list scrolled 600 px is 600 px higher.
+        assert_eq!(
+            menu_top(104.0, 640.0, 78.0, 600.0, 400.0),
+            104.0 + 40.0 + 39.0
+        );
+        // Never above or below the list.
+        assert_eq!(menu_top(104.0, 0.0, 78.0, 300.0, 400.0), 104.0);
+        assert_eq!(menu_top(104.0, 2000.0, 78.0, 0.0, 400.0), 504.0);
+    }
+
+    #[test]
+    fn a_preview_is_made_once_and_remade_when_the_answer_changes() {
+        let mut kept = HashMap::new();
+        let e = json!({ "id": "a", "reply": "## Done\n\n**Renamed** 12 files." });
+        assert_eq!(preview_of(&e, &mut kept), "Done Renamed 12 files.");
+        // Kept: the same answer is not parsed again.
+        kept.get_mut("a").unwrap().1 = "kept".into();
+        assert_eq!(preview_of(&e, &mut kept), "kept");
+        let e = json!({ "id": "a", "reply": "Now 13 files." });
+        assert_eq!(preview_of(&e, &mut kept), "Now 13 files.");
+        // The store's own plain line wins.
+        let e = json!({ "id": "a", "reply": "**x**", "preview": "Plain line" });
+        assert_eq!(preview_of(&e, &mut kept), "Plain line");
+    }
+
+    #[test]
+    fn only_the_opening_of_a_long_answer_is_read() {
+        let long = "é".repeat(2000);
+        let line = plain_reply(&long);
+        assert!(line.len() <= PREVIEW_FROM, "{}", line.len());
+        assert!(!line.is_empty());
+    }
 }

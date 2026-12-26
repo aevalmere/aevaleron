@@ -489,7 +489,39 @@ fn online_from(offline_env: Option<&OsStr>, connected: impl FnOnce() -> bool) ->
     connected()
 }
 
+/// How long an answer from Windows about the connection is used again.
+const CONNECTED_FOR: Duration = Duration::from_secs(3);
+
+/// What Windows last said about the connection, and when.
+static CONNECTED: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+
+/// Whether Windows says there is a connection. The bar asks this every
+/// time it opens, and the first question loads a system library, so the
+/// answer is kept for a few seconds and `init` asks once in the
+/// background before anything is on screen. An answer older than that is
+/// asked for again on the spot (cheap once the library is loaded), so a
+/// connection that came back is never reported as gone.
 fn connected() -> bool {
+    connected_from(&CONNECTED, std::time::Instant::now(), ask_windows)
+}
+
+fn connected_from(
+    kept: &Mutex<Option<(std::time::Instant, bool)>>,
+    now: std::time::Instant,
+    ask: impl FnOnce() -> bool,
+) -> bool {
+    if let Some((at, on)) = *kept.lock() {
+        if now.saturating_duration_since(at) < CONNECTED_FOR {
+            return on;
+        }
+    }
+    // Asked without the lock held: the first call can take a moment.
+    let on = ask();
+    *kept.lock() = Some((now, on));
+    on
+}
+
+fn ask_windows() -> bool {
     use windows_sys::Win32::Networking::WinInet::InternetGetConnectedState;
     let mut flags = 0u32;
     // SAFETY: an out-parameter and a reserved zero.
@@ -539,6 +571,7 @@ fn load_persisted() {
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
         return;
     };
+    *on_disk() = text;
     let mut i = inner().lock();
     if let Some(n) = v["lastChecked"].as_f64() {
         i.state.insert("lastChecked".into(), json!(n as u64));
@@ -548,10 +581,25 @@ fn load_persisted() {
     }
 }
 
+/// What updater.json holds, as far as this run knows: what was read at
+/// start, then what was last written.
+fn on_disk() -> std::sync::MutexGuard<'static, String> {
+    static TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    TEXT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Writes updater.json when what it would hold has changed. Most launches
+/// change nothing (same version, no check yet), and wrote the file anyway.
 fn persist() {
     let last = inner().lock().state["lastChecked"].clone();
-    let body = json!({ "lastChecked": last, "lastRunVersion": version() });
-    let _ = fs::write(user_file("updater.json"), body.to_string());
+    let body = json!({ "lastChecked": last, "lastRunVersion": version() }).to_string();
+    let mut held = on_disk();
+    if *held == body {
+        return;
+    }
+    if fs::write(user_file("updater.json"), &body).is_ok() {
+        *held = body;
+    }
 }
 
 fn schedule(ms: u64) {
@@ -643,6 +691,13 @@ fn fail(attempt: u64, message: &str, http: Option<u16>) {
 pub fn init(app: &AppHandle, user_data: &Path) {
     let _ = APP.set(app.clone());
     let _ = DIR.set(user_data.to_path_buf());
+    // The first question about the connection loads a system library. It
+    // is asked here, off every path, so opening the bar never waits on it.
+    let _ = std::thread::Builder::new()
+        .name("aeval-online".into())
+        .spawn(|| {
+            let _ = crate::crash::guard("updater-online", connected);
+        });
     if !packaged() {
         set(json!({ "status": "dev" }));
         return;
@@ -699,14 +754,14 @@ pub fn on_resume() {
     }
 }
 
+/// The app's shared client (shell/http.rs): a check no longer builds one
+/// of its own. Each request carries the limit the updater's own client had.
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(format!("Aevaleron/{}", version()))
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(45))
-        .build()
-        .unwrap_or_default()
+    crate::shell::http::client()
 }
+
+/// The most one request may take, the answer's body included.
+const REQUEST_LIMIT: Duration = Duration::from_secs(45);
 
 struct NetError {
     message: String,
@@ -730,7 +785,12 @@ impl From<reqwest::Error> for NetError {
 }
 
 async fn fetch_text(c: &reqwest::Client, url: &str, accept: &str) -> Result<String, NetError> {
-    let res = c.get(url).header("Accept", accept).send().await?;
+    let res = c
+        .get(url)
+        .header("Accept", accept)
+        .timeout(REQUEST_LIMIT)
+        .send()
+        .await?;
     let status = res.status();
     if !status.is_success() {
         return Err(NetError {
@@ -904,7 +964,7 @@ async fn download_inner(
     if latest.sha512.is_empty() {
         verify("", "")?;
     }
-    let mut res = c.get(url).send().await?;
+    let mut res = c.get(url).timeout(REQUEST_LIMIT).send().await?;
     let status = res.status();
     if !status.is_success() {
         return Err(NetError {
@@ -1055,7 +1115,9 @@ pub fn restart(app: &AppHandle) -> bool {
     if status() != "ready" {
         return false;
     }
-    if is_busy() {
+    // agents lane: nor while a coding agent is at work or its notification
+    // is up; `agents` calls `idle` when both are over.
+    if is_busy() || crate::agents::holds_update() {
         set(json!({ "restartPending": true }));
         return true;
     }
@@ -1092,6 +1154,13 @@ pub fn idle(app: &AppHandle) {
 
 pub fn is_ready() -> bool {
     status() == "ready"
+}
+
+/// An installer that is already running asked the app to close (the
+/// command pipe's "quit"): the update that was waiting must not be started
+/// beside it on the way out.
+pub fn installer_took_over() {
+    inner().lock().installer_started = true;
 }
 
 /// On exit: a downloaded update installs now (install on quit).
@@ -1303,5 +1372,25 @@ mod tests {
         assert!(!online_from(None, || false));
         // Forced offline never asks the OS.
         assert!(!online_from(Some(OsStr::new("1")), || panic!("asked")));
+    }
+
+    #[test]
+    fn windows_is_asked_about_the_connection_once_in_a_while() {
+        let kept = Mutex::new(None);
+        let start = std::time::Instant::now();
+        assert!(connected_from(&kept, start, || true));
+        // Asked again a moment later: the kept answer, Windows is left alone.
+        let soon = start + Duration::from_secs(1);
+        assert!(connected_from(&kept, soon, || panic!("asked again")));
+        // Once the answer is old it is asked for afresh, so a connection
+        // that dropped (or came back) shows.
+        let later = start + CONNECTED_FOR;
+        assert!(!connected_from(&kept, later, || false));
+        assert!(!connected_from(
+            &kept,
+            later + Duration::from_secs(1),
+            || panic!("asked again")
+        ));
+        assert!(connected_from(&kept, later + CONNECTED_FOR, || true));
     }
 }

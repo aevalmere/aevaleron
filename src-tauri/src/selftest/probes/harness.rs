@@ -102,8 +102,9 @@ extern "system" {
     fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut MemoryCounters, cb: u32) -> i32;
 }
 
-/// Bytes of private memory our process holds (Task Manager's "Memory").
-fn private_bytes() -> Option<usize> {
+/// Bytes of private memory our process holds now (Task Manager's
+/// "Memory"), and the most it has held since it started.
+fn private_bytes() -> Option<(usize, usize)> {
     let cb = std::mem::size_of::<MemoryCounters>() as u32;
     let mut m = MemoryCounters {
         head: [cb, 0],
@@ -112,7 +113,8 @@ fn private_bytes() -> Option<usize> {
     // SAFETY: our own process's pseudo handle, and a counters struct of the
     // size it says.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, cb) } != 0;
-    ok.then_some(m.sizes[8])
+    // PrivateUsage, and PeakPagefileUsage: the peak of the same count.
+    ok.then_some((m.sizes[8], m.sizes[7]))
 }
 
 fn ticks(t: &FILETIME) -> u64 {
@@ -139,14 +141,16 @@ fn cpu_ticks() -> Option<u64> {
     ok.then(|| ticks(&kernel) + ticks(&user))
 }
 
-/// Every process that is us or whose parent is us, by exe name.
-fn our_processes() -> Vec<String> {
+/// Every process that is us or whose parent is us, by exe name, and how
+/// many threads our own process has.
+fn our_processes() -> (Vec<String>, u32) {
     let me = std::process::id();
     let mut out = Vec::new();
+    let mut threads = 0;
     // SAFETY: a process snapshot read entry by entry and closed after.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
+            return (out, threads);
         };
         let mut e = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -158,6 +162,9 @@ fn our_processes() -> Vec<String> {
                     let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
                     out.push(String::from_utf16_lossy(&e.szExeFile[..len]));
                 }
+                if e.th32ProcessID == me {
+                    threads = e.cntThreads;
+                }
                 if Process32NextW(snap, &mut e).is_err() {
                     break;
                 }
@@ -165,17 +172,22 @@ fn our_processes() -> Vec<String> {
         }
         let _ = CloseHandle(snap);
     }
-    out
+    (out, threads)
 }
 
 /// What the app costs at rest, after every lane: its live pages, its
 /// processes (no WebView2 browser under it any more), its private memory
 /// after 10 s idle, its CPU over 5 s idle, and the hotkey-to-field times the
-/// bar lane recorded.
+/// bar lane recorded. And what it cost to get there: when the tray icon and
+/// the shortcuts were up, the most memory it ever held, how many threads it
+/// has, and how long a frame takes to draw.
 pub fn footprint(cx: &Cx) {
     let pages = cx.on_main(|_| crate::ui::labels().len());
     cx.log("nativeWindows", pages.map_or(-1, |n| n as i64));
-    let procs = our_processes();
+    let ms = |name: &str| crate::shell::marks::get(name).map_or(-1, |ms| ms as i64);
+    cx.log("trayMs", ms("tray"));
+    cx.log("hotkeyReadyMs", ms("hotkeys"));
+    let (procs, _) = our_processes();
     cx.log("processCount", procs.len());
     let browsers: Vec<&String> = procs
         .iter()
@@ -184,8 +196,22 @@ pub fn footprint(cx: &Cx) {
     cx.must("noWebView2", browsers.is_empty(), procs.join(","));
 
     cx.sleep(10_000);
-    let private = private_bytes().map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
+    let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+    let (private, peak) = private_bytes().map_or((-1.0, -1.0), |(now, peak)| (mb(now), mb(peak)));
     cx.log("idlePrivateMB", format!("{private:.1}"));
+    cx.log("peakPrivateMB", format!("{peak:.1}"));
+    // After the idle wait, so threads that only lived through the start
+    // are gone and this is what stays.
+    cx.log("threadCount", our_processes().1);
+    // Every frame drawn since the start, by every probe before this one.
+    let (frames, p95, worst) = crate::shell::platform::frames::stats();
+    match p95 {
+        Some(p95) => cx.log(
+            "frameP95Ms",
+            format!("{p95:.2} (frames {frames}, slowest {worst:.2})"),
+        ),
+        None => cx.log("frameP95Ms", "none"),
+    }
 
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
     let (t0, c0) = (Instant::now(), cpu_ticks());

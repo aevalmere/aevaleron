@@ -1,0 +1,137 @@
+// Liquid glass (src/ui/glass.rs, the aeval-glass crate). A glass surface is
+// a picture, its "plate", made in Rust from what is behind the window:
+// blurred, bent at the rim, tinted with paper until text reads, with its
+// soft shadow in a margin round the shape. GlassSurface draws that plate
+// under whatever the page puts inside it.
+//
+// To use it, wrap a surface:
+//
+//     GlassSurface {
+//         slot: 2;                       // 0..7, one per surface in a window
+//         radius: Theme.r-card;          // the corner radius
+//         thick: false;                  // true for long reading surfaces
+//         on: root.menu-open;            // false while it is not on screen
+//         ... the content, on nothing: no opaque fill under it ...
+//     }
+//
+// Never put a GlassSurface inside `if` or `for`. When such an element goes,
+// nothing tells Rust: its slot keeps a window-sized plate, the thread keeps
+// rendering it, and its shadow keeps passing clicks through. Keep the
+// element and drive it with `visible` and `on`.
+
+import { Theme } from "theme.slint";
+
+// One plate, as Rust hands it over.
+export struct GlassPlate {
+    image: image,
+    // Where the picture's first pixel is, from the surface's own corner
+    // (the margin for the shadow makes it negative), and the picture's
+    // size: exactly its pixels at this window's scale.
+    dx: length,
+    dy: length,
+    w: length,
+    h: length,
+    // The surface size it was made for.
+    sw: length,
+    sh: length,
+}
+
+export global Glass {
+    // This window's plates, by slot.
+    in property <[GlassPlate]> plates;
+    // No crossfade: a plate shows the moment it is set (page shots).
+    in property <bool> instant: false;
+    // Windows' high contrast is on. Glass is then no glass: every plate is
+    // the contrast theme's window colour with a line of its text colour at
+    // the edge (Rust sets the two: src/ui/glass.rs, from
+    // shell::sys::contrast_colours). What a page draws on it takes its
+    // colours from Theme.hc-* (src/a11y/contrast.rs).
+    in property <bool> high-contrast: false;
+    in property <color> hc-base: #000000;
+    in property <color> hc-text: #ffffff;
+    // A surface says where it is in the window, or that it is not shown.
+    callback report(slot: int, x: length, y: length, w: length, h: length, radius: length, thick: bool, on: bool);
+}
+
+export component GlassSurface inherits Rectangle {
+    // Which of the window's plates is this surface's. Two surfaces of one
+    // window never share a slot.
+    in property <int> slot;
+    in property <length> radius;
+    // Thin (false): the bar, trays, pills, cards, menus. Thick (true):
+    // surfaces read for a long time, frosted, liquid only at the rim.
+    in property <bool> thick: false;
+    // Whether the surface is on screen. Off, it draws nothing and its
+    // plate is freed.
+    in property <bool> on: true;
+
+    property <GlassPlate> plate: Glass.plates[root.slot];
+    property <bool> has: root.on && root.plate.w > 0;
+    // The plate fits this size. While a surface grows, paper fills in
+    // under the old plate until the new one lands.
+    property <bool> fits: abs((root.plate.sw - root.width) / 1px) < 0.75 && abs((root.plate.sh - root.height) / 1px) < 0.75;
+    property <float> fade: root.has ? 1 : 0;
+    animate fade {
+        duration: Glass.instant ? 0ms : 120ms;
+        easing: cubic-bezier(0.23, 1, 0.32, 1);
+    }
+
+    function tell() {
+        Glass.report(root.slot, root.absolute-position.x, root.absolute-position.y, root.width, root.height, root.radius, root.thick, root.on);
+    }
+
+    init => {
+        root.tell();
+    }
+    changed absolute-position => {
+        root.tell();
+    }
+    changed width => {
+        root.tell();
+    }
+    changed height => {
+        root.tell();
+    }
+    changed radius => {
+        root.tell();
+    }
+    changed thick => {
+        root.tell();
+    }
+    changed on => {
+        root.tell();
+    }
+
+    // Paper of the same shape until the first plate arrives: never a
+    // transparent or a black flash.
+    Rectangle {
+        visible: root.on && (root.fade < 1 || !root.fits);
+        border-radius: root.radius;
+        background: Glass.high-contrast ? Glass.hc-base : Theme.base;
+        // A contrast theme draws its edges.
+        border-width: Glass.high-contrast ? 1px : 0px;
+        border-color: Glass.hc-text;
+    }
+
+    // The plate, pixel for pixel. While the surface has another size than
+    // the plate was made for (it is growing or shrinking, and the new plate
+    // lands when it stops), the old one is cut to the surface's box: its
+    // shadow and its far rim do not hang outside a surface that shrank, and
+    // the paper above fills what a surface that grew has gained.
+    Rectangle {
+        clip: !root.fits;
+        Image {
+            visible: root.has;
+            x: root.plate.dx;
+            y: root.plate.dy;
+            width: root.plate.w;
+            height: root.plate.h;
+            source: root.plate.image;
+            image-fit: fill;
+            image-rendering: pixelated;
+            opacity: root.fade;
+        }
+    }
+
+    @children
+}

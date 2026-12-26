@@ -138,7 +138,7 @@ impl ApiError {
 
 /// A provider's message with anything shaped like an API key replaced:
 /// OpenAI quotes part of a rejected key back, and the message travels to
-/// the page (Copy details) and the logs, where no key may appear.
+/// the page (Copy error details) and the logs, where no key may appear.
 pub fn redact_keys(text: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(KEY_PATTERN).expect("key pattern"));
@@ -347,7 +347,7 @@ fn retry() -> Action {
 }
 
 fn copy_details() -> Action {
-    Action::new("copy-details", "Copy details")
+    Action::new("copy-details", "Copy error details")
 }
 
 fn choose_model(kind: Kind) -> Action {
@@ -364,7 +364,7 @@ const DAILY_CAP_OPENROUTER: &str = "You've used today's free questions on OpenRo
 come back tomorrow, and adding credit raises the daily limit.";
 
 const FREE_STILL_BUSY: &str = "Free models are still busy. Try again in a minute, or add \
-another provider for busy times.";
+another AI service for busy times.";
 
 const SERVER_BACKUP: &str = "OpenRouter returned a server error, on this model and on the \
 backup. Retry in a moment.";
@@ -443,7 +443,7 @@ or add credit to keep asking now."
             actions.push(retry());
             actions.extend(ask_next(a));
             let at = "providers".to_string();
-            actions.push(section("add-provider", "Add a provider", at));
+            actions.push(section("add-provider", "Add an AI service", at));
             FREE_STILL_BUSY.to_string()
         }
         codes::RATE_LIMITED => {
@@ -621,7 +621,7 @@ account for it."
     }
 }
 
-/// `Copy details`: the raw facts behind the sentence, ids included.
+/// `Copy error details`: the raw facts behind the sentence, ids included.
 pub fn details(err: &ApiError, a: &About<'_>) -> String {
     let mut parts = vec![a.provider.name().to_string()];
     if !a.model.is_empty() {

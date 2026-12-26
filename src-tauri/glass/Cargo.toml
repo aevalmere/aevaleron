@@ -1,0 +1,11 @@
+[package]
+name = "aeval-glass"
+version = "0.1.0"
+description = "Aevaleron's liquid glass: one surface's picture, made from what is behind it"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# Pure Rust and std only: no OS calls, so it tests anywhere and can build at
+# opt-level 3 in every profile (see the parent Cargo.toml).
+[dependencies]

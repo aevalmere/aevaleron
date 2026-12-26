@@ -99,6 +99,65 @@ pub fn cpu_ok() -> bool {
 /// Keeps the loaded model for as long as `on` (dictation is on).
 pub fn pin(on: bool) {
     PINNED.store(on, Ordering::SeqCst);
+    if !on {
+        // A model that was held only by the pin now has ten minutes.
+        let slot = LOADED.lock();
+        watch_idle(&slot);
+    }
+}
+
+/// What the idle watch does next, given how long the loaded model has gone
+/// unused (None: no model is loaded) and whether it is pinned.
+#[derive(Debug, PartialEq, Eq)]
+enum Idle {
+    /// Nothing to let go: the watch ends.
+    Done,
+    /// Unused for long enough: the model goes, and the watch ends.
+    Drop,
+    /// Used not long ago: look again after this long.
+    Wait(Duration),
+}
+
+fn idle_step(unused: Option<Duration>, pinned: bool) -> Idle {
+    match unused {
+        None => Idle::Done,
+        Some(_) if pinned => Idle::Done,
+        Some(d) if d >= KEEP => Idle::Drop,
+        Some(d) => Idle::Wait(KEEP - d),
+    }
+}
+
+/// Makes sure a model that is loaded and not pinned is let go once it has
+/// gone unused for [`KEEP`]. One thread, asleep until the model's time is
+/// up, and gone when there is nothing left to let go: it used to wake every
+/// 30 s for the life of the app, pinned model or not. Called with the slot
+/// locked, so the thread's last look and a new ask cannot miss each other.
+fn watch_idle(slot: &Option<Loaded>) {
+    if slot.is_none() || PINNED.load(Ordering::SeqCst) || EVICTOR.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("voice-idle".into())
+        .spawn(|| loop {
+            let wait = {
+                let mut slot = LOADED.lock();
+                let unused = slot.as_ref().map(|l| l.used.elapsed());
+                match idle_step(unused, PINNED.load(Ordering::SeqCst)) {
+                    Idle::Wait(d) => d,
+                    step => {
+                        if step == Idle::Drop {
+                            *slot = None;
+                        }
+                        EVICTOR.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            };
+            std::thread::sleep(wait);
+        });
+    if spawned.is_err() {
+        EVICTOR.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The library's devices are registered once, before the first model.
@@ -148,7 +207,9 @@ fn load(path: &Path) -> Result<Arc<Engine>, String> {
     let mut slot = LOADED.lock();
     if let Some(l) = slot.as_mut().filter(|l| l.path == path) {
         l.used = Instant::now();
-        return Ok(l.engine.clone());
+        let engine = l.engine.clone();
+        watch_idle(&slot);
+        return Ok(engine);
     }
     *slot = None;
     let engine = Arc::new(cold(path)?);
@@ -157,17 +218,7 @@ fn load(path: &Path) -> Result<Arc<Engine>, String> {
         engine: engine.clone(),
         used: Instant::now(),
     });
-    drop(slot);
-    if !EVICTOR.swap(true, Ordering::SeqCst) {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(Duration::from_secs(30));
-            let mut slot = LOADED.lock();
-            let idle = slot.as_ref().is_some_and(|l| l.used.elapsed() >= KEEP);
-            if idle && !PINNED.load(Ordering::SeqCst) {
-                *slot = None;
-            }
-        });
-    }
+    watch_idle(&slot);
     Ok(engine)
 }
 
@@ -190,6 +241,21 @@ pub fn loaded(path: &Path) -> bool {
 /// Sets the thread count (the speed probe); 0 goes back to the default.
 pub fn set_threads(n: i32) {
     THREADS.store(n, Ordering::SeqCst);
+}
+
+/// The thread count measured for this model on this PC in an earlier run
+/// (engine.rs keeps it in the settings): used as if it had just been
+/// measured, so the measuring is not done again.
+pub fn set_tuned(n: i32) {
+    if n > 0 {
+        TUNED.store(n, Ordering::SeqCst);
+    }
+}
+
+/// The thread count in use from a measurement, this run's or a remembered
+/// one; 0 when there is none.
+pub fn tuned() -> i32 {
+    TUNED.load(Ordering::SeqCst)
 }
 
 pub fn threads() -> i32 {
@@ -455,6 +521,18 @@ mod tests {
         // Within a tenth is a tie, and the tie goes to fewer threads.
         assert_eq!(pick(&[(2, 105), (4, 100), (8, 99)]), Some(2));
         assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn an_unused_model_goes_after_its_time_and_a_pinned_one_stays() {
+        let min = Duration::from_secs(60);
+        assert_eq!(idle_step(None, false), Idle::Done);
+        // Pinned (dictation is on): nothing to watch, however long ago.
+        assert_eq!(idle_step(Some(KEEP * 3), true), Idle::Done);
+        assert_eq!(idle_step(Some(KEEP), false), Idle::Drop);
+        // Used four minutes ago: one sleep of the six that are left.
+        assert_eq!(idle_step(Some(min * 4), false), Idle::Wait(min * 6));
+        assert_eq!(idle_step(Some(Duration::ZERO), false), Idle::Wait(KEEP));
     }
 
     #[test]

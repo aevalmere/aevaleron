@@ -29,4 +29,14 @@ noWebView2
 idlePrivateMB
 idleCpuPct
 hotkeyToFocusMs
+# liquid-L9: the start and the frame, as numbers. trayMs and hotkeyReadyMs
+# are ms from process start to the tray icon and to registered shortcuts
+# (shell/marks.rs); peakPrivateMB is the most private memory the process
+# ever held; threadCount is taken after the idle wait; frameP95Ms is the
+# 95th percentile of every frame's draw time (shell/platform.rs frames).
+trayMs
+hotkeyReadyMs
+peakPrivateMB
+threadCount
+frameP95Ms
 done

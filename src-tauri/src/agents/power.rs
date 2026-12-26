@@ -9,6 +9,9 @@
 //! The plan's lid action only runs when the lid moves. So when the last
 //! agent stops with the lid already shut, this app follows the lid
 //! (`watch_lid`) and, a minute later, does what closing it would have done.
+//!
+//! An agent may also ask for a sleep, a restart or a shutdown outright
+//! (`PowerKind`). The calls that carry one out sit behind `PowerOs`.
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
 
@@ -545,9 +548,295 @@ pub fn suspend(how: LidSleep) -> bool {
     unsafe { SetSuspendState(hibernate, 0, 0) != 0 }
 }
 
+// ------------------------------------------------- sleep, restart, shut down
+
+/// What an agent may ask for with `--sleep`, `--restart` or `--shutdown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerKind {
+    Sleep,
+    Restart,
+    Shutdown,
+}
+
+impl PowerKind {
+    /// The command's action word: "sleep", "restart", "shutdown".
+    pub fn parse(action: &str) -> Option<PowerKind> {
+        match action {
+            "sleep" => Some(PowerKind::Sleep),
+            "restart" => Some(PowerKind::Restart),
+            "shutdown" => Some(PowerKind::Shutdown),
+            _ => None,
+        }
+    }
+
+    /// As a noun: "Cancel the sleep", "a restart is already pending".
+    pub fn word(self) -> &'static str {
+        match self {
+            PowerKind::Sleep => "sleep",
+            PowerKind::Restart => "restart",
+            PowerKind::Shutdown => "shutdown",
+        }
+    }
+
+    /// As a verb: "agents may not put to sleep this computer".
+    pub fn verb(self) -> &'static str {
+        match self {
+            PowerKind::Sleep => "put to sleep",
+            PowerKind::Restart => "restart",
+            PowerKind::Shutdown => "shut down",
+        }
+    }
+
+    /// The start of the command's answer to the agent that asked.
+    pub fn title(self) -> &'static str {
+        match self {
+            PowerKind::Sleep => "Going to sleep in 15 seconds",
+            PowerKind::Restart => "Restarting in 60 seconds",
+            PowerKind::Shutdown => "Shutting down in 60 seconds",
+        }
+    }
+
+    /// The countdown card's title as it first goes up. It names the PC:
+    /// "Restarting" alone reads as the app or the agent restarting. The
+    /// page counts the seconds down in the same words (ui/cards.rs).
+    pub fn card_title(self) -> &'static str {
+        match self {
+            PowerKind::Sleep => "This PC goes to sleep in 15 seconds",
+            PowerKind::Restart => "This PC restarts in 60 seconds",
+            PowerKind::Shutdown => "This PC shuts down in 60 seconds",
+        }
+    }
+
+    /// How long the person has to cancel.
+    pub fn grace_ms(self) -> u64 {
+        match self {
+            PowerKind::Sleep => 15_000,
+            PowerKind::Restart | PowerKind::Shutdown => 60_000,
+        }
+    }
+}
+
+/// A sleep, restart or shutdown that was asked for and is counting down.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Countdown {
+    pub kind: PowerKind,
+    /// When it happens, ms since the Unix epoch.
+    pub due: u64,
+    /// The session that asked, when it is a known one, and its process:
+    /// neither counts as "still busy" when the time is up.
+    pub asker: Option<String>,
+    pub pid: u32,
+    pub pid_start: u64,
+    /// The project that asked, for the card.
+    pub label: String,
+    /// The agent that asked, as people call it ("Claude Code"). Empty when
+    /// it is not known which one it was.
+    pub agent: String,
+    /// The card that shows the countdown, by its place in the queue.
+    pub card: u64,
+    /// How much of the grace period is still to run, in ms. It runs down
+    /// only while the card is on screen with someone there to see it;
+    /// `due` follows it, for the card's words.
+    pub left: u64,
+    /// For how long it has not been able to run, in ms.
+    pub waited: u64,
+    /// The asker's own keep-awake hold, by its key: it does not stand in
+    /// the way, and is let go only when the PC really goes.
+    pub hold: String,
+}
+
+/// How long a countdown may stand still (its card not on screen, or nobody
+/// at the keyboard) before it is called off.
+pub const COUNT_WAIT_MS: u64 = 120_000;
+
+/// Where a countdown stands after a look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count {
+    /// Running down.
+    Running,
+    /// Standing still: nobody can see its card.
+    Waiting,
+    /// Over: the PC may go.
+    Due,
+    /// It stood still for too long and is called off.
+    GaveUp,
+}
+
+impl Countdown {
+    /// A countdown of `kind`'s grace period, starting at `now`.
+    pub fn new(kind: PowerKind, now: u64) -> Countdown {
+        Countdown {
+            kind,
+            due: now + kind.grace_ms(),
+            asker: None,
+            pid: 0,
+            pid_start: 0,
+            label: String::new(),
+            agent: String::new(),
+            card: 0,
+            left: kind.grace_ms(),
+            waited: 0,
+            hold: String::new(),
+        }
+    }
+
+    /// Moves the countdown on by `step` ms of time that really passed.
+    /// It runs only while its card is `shown` and someone is `present`
+    /// to cancel it (or the person allowed it while away): the wall clock
+    /// alone never ends it, so neither a clock that jumps nor a card that
+    /// did not come up lets the PC go unseen.
+    pub fn step(&mut self, step: u64, shown: bool, present: bool, now: u64) -> Count {
+        let state = if shown && present {
+            self.waited = 0;
+            self.left = self.left.saturating_sub(step);
+            if self.left == 0 {
+                Count::Due
+            } else {
+                Count::Running
+            }
+        } else {
+            self.waited = self.waited.saturating_add(step);
+            if self.waited >= COUNT_WAIT_MS {
+                Count::GaveUp
+            } else {
+                Count::Waiting
+            }
+        };
+        // The card reads its seconds from `due`. It is moved only when it
+        // is off by a second, so the card is not sent again at every look.
+        let due = now + self.left;
+        if due.abs_diff(self.due) >= 1_000 || self.left == 0 {
+            self.due = due;
+        }
+        state
+    }
+}
+
+/// The calls that really change the PC's power state, behind a seam so the
+/// tests reach every decision without one of them running.
+pub trait PowerOs {
+    fn sleep(&self) -> Result<(), String>;
+    fn restart(&self) -> Result<(), String>;
+    fn shut_down(&self) -> Result<(), String>;
+}
+
+/// The real thing: Windows' own sleep, and `shutdown.exe` for the others.
+pub struct Windows;
+
+/// CREATE_NO_WINDOW: no console flashes up for shutdown.exe.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn shutdown_exe(arg: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let system = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    std::process::Command::new(system.join("System32").join("shutdown.exe"))
+        .args([arg, "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+impl PowerOs for Windows {
+    fn sleep(&self) -> Result<(), String> {
+        if suspend(LidSleep::Sleep) {
+            Ok(())
+        } else {
+            Err("Windows refused to sleep.".to_string())
+        }
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        shutdown_exe("/r")
+    }
+
+    fn shut_down(&self) -> Result<(), String> {
+        shutdown_exe("/s")
+    }
+}
+
+/// What the countdown came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Expiry {
+    /// The PC is going down.
+    Went,
+    /// It was called off or failed: a note to show, title and detail.
+    Note(String, String),
+}
+
+/// The countdown is over. Work that started while it ran wins: with
+/// anything in `blockers` nothing happens and a note says what became
+/// busy. Otherwise `before` runs (the last saves) and the PC goes.
+pub fn at_expiry(
+    kind: PowerKind,
+    blockers: &[String],
+    os: &dyn PowerOs,
+    before: impl FnOnce(),
+) -> Expiry {
+    if !blockers.is_empty() {
+        return Expiry::Note(
+            format!("Did not {}", kind.verb()),
+            format!("{} became busy.", blockers.join(", ")),
+        );
+    }
+    before();
+    let done = match kind {
+        PowerKind::Sleep => os.sleep(),
+        PowerKind::Restart => os.restart(),
+        PowerKind::Shutdown => os.shut_down(),
+    };
+    match done {
+        Ok(()) => Expiry::Went,
+        Err(why) => Expiry::Note(format!("Could not {}", kind.verb()), why),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_countdown_runs_only_in_front_of_someone() {
+        let mut c = Countdown::new(PowerKind::Sleep, 1_000_000);
+        assert_eq!((c.left, c.due), (15_000, 1_015_000));
+        // Its card is not up yet: it stands still, whatever the clock says.
+        assert_eq!(c.step(250, false, true, 1_000_250), Count::Waiting);
+        assert_eq!(c.step(1_000, false, true, 9_000_000), Count::Waiting);
+        assert_eq!(c.left, 15_000);
+        // The card's clock follows: fifteen seconds from now, not from then.
+        assert_eq!(c.due, 9_015_000);
+        // Up, with nobody at the keyboard: still standing.
+        assert_eq!(c.step(1_000, true, false, 9_001_000), Count::Waiting);
+        assert_eq!(c.left, 15_000);
+        // Up in front of someone: it runs, by the time that really passed.
+        assert_eq!(c.step(1_000, true, true, 9_002_000), Count::Running);
+        assert_eq!((c.left, c.waited), (14_000, 0));
+        // A clock set forward an hour does not end it.
+        assert_eq!(
+            c.step(250, true, true, 9_002_250 + 3_600_000),
+            Count::Running
+        );
+        assert_eq!(c.left, 13_750);
+        let mut now = 20_000_000;
+        let mut last = Count::Running;
+        for _ in 0..55 {
+            now += 250;
+            last = c.step(250, true, true, now);
+        }
+        assert_eq!((last, c.left), (Count::Due, 0));
+        assert_eq!(c.due, now);
+        // Left standing for two minutes, it is called off.
+        let mut c = Countdown::new(PowerKind::Restart, 0);
+        let mut last = Count::Waiting;
+        for _ in 0..(COUNT_WAIT_MS / 1_000) {
+            assert_eq!(last, Count::Waiting);
+            last = c.step(1_000, true, false, 0);
+        }
+        assert_eq!(last, Count::GaveUp);
+        assert_eq!(c.left, 60_000, "none of the grace period was used");
+    }
 
     #[test]
     fn the_lid_report_is_read_from_its_first_byte() {
@@ -659,5 +948,98 @@ mod tests {
         }
         // Asking about the lid never fails the caller.
         let _ = has_lid();
+    }
+
+    /// Stands in for Windows: counts what was asked of it, changes nothing.
+    #[derive(Default)]
+    struct Fake {
+        calls: std::cell::RefCell<Vec<&'static str>>,
+        fail: bool,
+    }
+
+    impl Fake {
+        fn note(&self, call: &'static str) -> Result<(), String> {
+            self.calls.borrow_mut().push(call);
+            if self.fail {
+                Err("Windows said no.".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl PowerOs for Fake {
+        fn sleep(&self) -> Result<(), String> {
+            self.note("sleep")
+        }
+        fn restart(&self) -> Result<(), String> {
+            self.note("restart")
+        }
+        fn shut_down(&self) -> Result<(), String> {
+            self.note("shutdown")
+        }
+    }
+
+    #[test]
+    fn each_power_request_has_its_words_and_its_grace() {
+        assert_eq!(PowerKind::parse("sleep"), Some(PowerKind::Sleep));
+        assert_eq!(PowerKind::parse("restart"), Some(PowerKind::Restart));
+        assert_eq!(PowerKind::parse("shutdown"), Some(PowerKind::Shutdown));
+        assert_eq!(PowerKind::parse("awake"), None);
+        assert_eq!(PowerKind::Sleep.grace_ms(), 15_000);
+        assert_eq!(PowerKind::Restart.grace_ms(), 60_000);
+        assert_eq!(PowerKind::Shutdown.grace_ms(), 60_000);
+        assert_eq!(PowerKind::Sleep.title(), "Going to sleep in 15 seconds");
+        assert_eq!(PowerKind::Restart.title(), "Restarting in 60 seconds");
+        assert_eq!(PowerKind::Shutdown.title(), "Shutting down in 60 seconds");
+        assert_eq!(PowerKind::Shutdown.verb(), "shut down");
+        assert_eq!(PowerKind::Shutdown.word(), "shutdown");
+    }
+
+    #[test]
+    fn the_countdown_ends_in_the_call_that_was_asked_for() {
+        for (kind, call) in [
+            (PowerKind::Sleep, "sleep"),
+            (PowerKind::Restart, "restart"),
+            (PowerKind::Shutdown, "shutdown"),
+        ] {
+            let os = Fake::default();
+            let saved = std::cell::Cell::new(false);
+            let out = at_expiry(kind, &[], &os, || saved.set(true));
+            assert_eq!(out, Expiry::Went);
+            assert_eq!(*os.calls.borrow(), [call]);
+            assert!(saved.get(), "the last saves run before the PC goes");
+        }
+    }
+
+    #[test]
+    fn work_that_started_during_the_countdown_wins() {
+        let os = Fake::default();
+        let saved = std::cell::Cell::new(false);
+        let busy = ["site (Codex)".to_string(), "Blender open".to_string()];
+        let out = at_expiry(PowerKind::Sleep, &busy, &os, || saved.set(true));
+        assert_eq!(
+            out,
+            Expiry::Note(
+                "Did not put to sleep".into(),
+                "site (Codex), Blender open became busy.".into()
+            )
+        );
+        assert!(os.calls.borrow().is_empty(), "nothing was asked of Windows");
+        assert!(!saved.get());
+    }
+
+    #[test]
+    fn a_refusal_from_windows_is_told() {
+        let os = Fake {
+            fail: true,
+            ..Fake::default()
+        };
+        let out = at_expiry(PowerKind::Restart, &[], &os, || {});
+        assert_eq!(
+            out,
+            Expiry::Note("Could not restart".into(), "Windows said no.".into())
+        );
+        assert_eq!(*os.calls.borrow(), ["restart"]);
     }
 }

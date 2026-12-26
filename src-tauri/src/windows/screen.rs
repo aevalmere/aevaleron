@@ -7,6 +7,10 @@
 //! layout and the same active-display rule (D-09).
 
 use std::cmp::Ordering;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -134,15 +138,64 @@ fn build(mons: &[cap::Monitor], forced: Option<f64>) -> Vec<Display> {
     out
 }
 
-/// Every display, primary first.
-pub fn all() -> Vec<Display> {
-    let mut out = build(&cap::monitors(), forced_scale());
+/// The displays as last read, with when and under which forced scale.
+struct Remembered {
+    at: Instant,
+    forced: Option<f64>,
+    list: Vec<Display>,
+}
+
+fn remembered() -> &'static Mutex<Option<Remembered>> {
+    static R: OnceLock<Mutex<Option<Remembered>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(None))
+}
+
+/// How long a read of the displays is good for with no word of a change.
+/// Windows tells us about every change that matters and each one forgets
+/// the read at once (`invalidate`): a display coming or going, a DPI
+/// change, and the work area moving with the taskbar (WM_SETTINGCHANGE).
+/// So an open of the bar almost never enumerates the displays. The age is
+/// only a net under a message that never came.
+const FRESH: Duration = Duration::from_secs(60);
+
+/// The displays changed: the next question reads them again.
+pub fn invalidate() {
+    *remembered().lock() = None;
+}
+
+/// Whether what was read `age` ago under `was` still answers a question
+/// asked under `now`.
+fn still_good(age: Duration, was: Option<f64>, now: Option<f64>) -> bool {
+    age < FRESH && was == now
+}
+
+/// Every display, primary first, straight from Windows.
+fn read_all(forced: Option<f64>) -> Vec<Display> {
+    let mut out = build(&cap::monitors(), forced);
     if out.is_empty() {
         let r = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-        let s = forced_scale().unwrap_or(1.0);
+        let s = forced.unwrap_or(1.0);
         out.push(Display::from_px(0, true, s, r, r));
     }
     out
+}
+
+/// Every display, primary first. Remembered between calls (see `FRESH`).
+pub fn all() -> Vec<Display> {
+    let forced = forced_scale();
+    if let Some(r) = remembered().lock().as_ref() {
+        if still_good(r.at.elapsed(), r.forced, forced) {
+            return r.list.clone();
+        }
+    }
+    // Read outside the lock: the enumeration calls back into Windows.
+    let list = read_all(forced);
+    *remembered().lock() = Some(Remembered {
+        at: Instant::now(),
+        forced,
+        list: list.clone(),
+    });
+    list
 }
 
 pub fn primary() -> Display {
@@ -297,6 +350,20 @@ pub fn px_to_dip(r: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_of_the_displays_is_reused_only_while_it_is_good() {
+        let ms = Duration::from_millis;
+        assert!(still_good(ms(0), None, None));
+        assert!(still_good(ms(900), Some(1.5), Some(1.5)));
+        // Changes forget the read themselves, so it outlives the old second.
+        assert!(still_good(ms(1000), None, None));
+        assert!(still_good(FRESH - ms(1), None, None));
+        // Too old, or read under another forced scale.
+        assert!(!still_good(FRESH, None, None));
+        assert!(!still_good(ms(10), None, Some(1.5)));
+        assert!(!still_good(ms(10), Some(1.25), Some(1.5)));
+    }
     use crate::capture::screen::tests::pr;
 
     fn mon(device: &str, primary: bool, dpi: u32, phys: cap::PxRect) -> cap::Monitor {

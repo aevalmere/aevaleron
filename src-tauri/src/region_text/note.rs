@@ -1,5 +1,5 @@
-//! The confirmation for "Copy text from screen": a small capsule beside the
-//! rectangle that says what happened ("Copied 42 words" and the first few of
+//! The confirmation for "Copy text from screen": a small glass card beside
+//! the rectangle that says what happened ("Copied 42 words" and the first few of
 //! them) and goes away by itself. It never takes the keyboard focus (the
 //! person is still in their app), lets clicks through, and stays out of
 //! screenshots.
@@ -22,11 +22,14 @@ use crate::shell::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use super::assemble;
 
 pub const LABEL: &str = "region-note";
+/// The widest and tallest the card gets (a title and two lines under it).
 const WIDTH: f64 = 380.0;
-const HEIGHT: f64 = 92.0;
-/// Between the rectangle and the note's window; the capsule sits a little
-/// inside its window.
-const GAP: f64 = 4.0;
+const HEIGHT: f64 = 88.0;
+/// The room round the card, inside its window, for the card's shadow
+/// (ui/card-note.slint `margin`).
+const SHADOW: f64 = 24.0;
+/// Between the rectangle and the card.
+const GAP: f64 = 8.0;
 /// The capsule's fade in the page (region-note.css: 150 ms of opacity, 240 ms
 /// of travel) and the frame after it.
 const FADE: Duration = Duration::from_millis(260);
@@ -81,8 +84,8 @@ impl Note {
     /// Reading failed: what happened and what to do.
     pub fn failed(e: &DesktopError) -> Note {
         if e.code == "NO_OCR" {
-            let title = "Windows cannot read text in pictures yet";
-            let lead = "Add a language with text recognition in Windows Settings, then try again.";
+            let title = "Windows needs a language pack to read text";
+            let lead = "In Windows Settings, open Time & language and add a language that has text recognition.";
             return Note::new("error", title, lead, ERROR_MS);
         }
         if e.code == crate::privacy::CODE {
@@ -153,7 +156,12 @@ fn create(app: &AppHandle) -> crate::shell::Result<crate::shell::WebviewWindow> 
     let raw = capture::hwnd_of(&win);
     win::tool_window(raw, true);
     win::set_mouse_through(raw, true);
-    capture::exclude_window(raw);
+    // The shadow watch must not hand the clicks back (platform.rs).
+    crate::shell::platform::note_through(raw, true);
+    // A note Windows would not hide from capture gets paper, not glass
+    // made from a grab that holds the note itself (backdrop.rs).
+    let hidden = !capture::can_hide_from_capture() || capture::exclude_window(raw);
+    crate::windows::flags::note_hidden(raw, hidden);
     Ok(win)
 }
 
@@ -168,31 +176,38 @@ pub fn prepare(app: &AppHandle) {
     }
 }
 
-/// Where the note goes, in physical pixels: centred under the rectangle,
-/// above it when there is no room below, and inside its bottom edge when
-/// the rectangle fills the screen. Always inside the work area.
-pub fn place_near(area: PxRect, work: PxRect, scale: f64) -> PxRect {
-    let w = (WIDTH * scale).round() as i32;
-    let h = (HEIGHT * scale).round() as i32;
+/// Where the note's window goes, in physical pixels, and whether it is over
+/// the rectangle (the card then keeps to the window's bottom edge). The
+/// card is centred under the rectangle, above it when there is no room
+/// below, and inside its bottom edge when the rectangle fills the screen.
+/// The card is always inside the work area; the margin round it, which
+/// holds only its shadow, may reach past.
+pub fn place_near(area: PxRect, work: PxRect, scale: f64) -> (PxRect, bool) {
+    let m = (SHADOW * scale).round() as i32;
+    let w = (WIDTH * scale).round() as i32 + 2 * m;
+    let card_h = (HEIGHT * scale).round() as i32;
+    let h = card_h + 2 * m;
     let gap = (GAP * scale).round() as i32;
     let centred = area.x + area.width / 2 - w / 2;
-    let x = centred.min(work.x + work.width - w).max(work.x);
+    let x = centred.min(work.x + work.width - w + m).max(work.x - m);
     let (top, bottom) = (work.y, work.y + work.height);
+    // The card's own top when under the rectangle, its bottom when over.
     let below = area.y + area.height + gap;
-    let above = area.y - gap - h;
-    let y = if below + h <= bottom {
-        below
-    } else if above >= top {
-        above
+    let over = area.y - gap;
+    let (y, above) = if below + card_h <= bottom {
+        (below - m, false)
+    } else if over - card_h >= top {
+        (over + m - h, true)
     } else {
-        (bottom - h - gap).max(top)
+        ((bottom - gap + m - h).max(top - m), true)
     };
-    PxRect {
+    let rect = PxRect {
         x,
         y,
         width: w,
         height: h,
-    }
+    };
+    (rect, above)
 }
 
 /// Sends what waits, once the page can hear it.
@@ -220,13 +235,16 @@ pub fn page_ready(app: &AppHandle) {
 /// takes it down again after its time.
 pub fn show(app: &AppHandle, area: PxRect, display: &screen::Display, note: &Note) {
     prepare(app);
+    let (at, above) = place_near(area, display.work_phys, display.scale_factor);
+    let mut payload = note.payload();
+    // The page keeps the card on the side of its window the rectangle is.
+    payload["side"] = json!(if above { "above" } else { "below" });
     let seq = {
         let mut s = state();
         s.seq += 1;
-        s.waiting = Some(note.payload());
+        s.waiting = Some(payload);
         s.seq
     };
-    let at = place_near(area, display.work_phys, display.scale_factor);
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = a.get_webview_window(LABEL) {
@@ -282,35 +300,43 @@ mod tests {
     #[test]
     fn the_note_sits_under_the_rectangle() {
         let work = px(0, 0, 1920, 1040);
-        let r = place_near(px(300, 200, 200, 100), work, 1.0);
-        assert_eq!(r, px(210, 304, 380, 92));
+        // The window is the card (380 x 88 at most) and 24 px round it; the
+        // card's top is 8 px under the rectangle.
+        let (r, above) = place_near(px(300, 200, 200, 100), work, 1.0);
+        assert_eq!(r, px(186, 284, 428, 136));
+        assert!(!above);
+        assert_eq!(r.y + 24, 300 + 8);
         // At 150 % everything is half as large again.
-        let r = place_near(px(300, 200, 200, 100), work, 1.5);
-        assert_eq!(r, px(115, 306, 570, 138));
+        let (r, _) = place_near(px(300, 200, 200, 100), work, 1.5);
+        assert_eq!(r, px(79, 276, 642, 204));
     }
 
     #[test]
     fn it_goes_above_when_there_is_no_room_below() {
         let work = px(0, 0, 1920, 1040);
-        let r = place_near(px(300, 800, 200, 200), work, 1.0);
-        assert_eq!((r.x, r.y), (210, 704));
+        let (r, above) = place_near(px(300, 900, 200, 100), work, 1.0);
+        assert!(above);
+        // The card's bottom edge is 8 px over the rectangle.
+        assert_eq!((r.x, r.y + r.height - 24), (186, 892));
         // The rectangle is the whole screen: inside its bottom edge.
-        let r = place_near(px(0, 0, 1920, 1080), work, 1.0);
-        assert_eq!((r.x, r.y), (770, 944));
+        let (r, above) = place_near(px(0, 0, 1920, 1080), work, 1.0);
+        assert!(above);
+        assert_eq!((r.x, r.y + r.height - 24), (746, 1032));
     }
 
     #[test]
-    fn it_stays_inside_the_work_area() {
+    fn the_card_stays_inside_the_work_area() {
         let work = px(-1280, 0, 1280, 984);
-        // Against the left edge of a display left of the primary.
-        let r = place_near(px(-1280, 100, 40, 40), work, 1.0);
-        assert_eq!((r.x, r.y), (-1280, 144));
+        // Against the left edge of a display left of the primary: the
+        // card starts at the edge, its shadow's margin reaches past.
+        let (r, _) = place_near(px(-1280, 100, 40, 40), work, 1.0);
+        assert_eq!((r.x + 24, r.y + 24), (-1280, 148));
         // Against the right edge.
-        let r = place_near(px(-60, 100, 60, 40), work, 1.0);
-        assert_eq!(r.x + r.width, 0);
+        let (r, _) = place_near(px(-60, 100, 60, 40), work, 1.0);
+        assert_eq!(r.x + r.width - 24, 0);
         // A work area smaller than the note still starts inside it.
-        let r = place_near(px(10, 10, 20, 20), px(0, 0, 200, 60), 1.0);
-        assert_eq!((r.x, r.y), (0, 0));
+        let (r, _) = place_near(px(10, 10, 20, 20), px(0, 0, 200, 60), 1.0);
+        assert_eq!((r.x + 24, r.y + 24), (0, 0));
     }
 
     #[test]
@@ -325,7 +351,11 @@ mod tests {
             "No text found here. The clipboard is unchanged."
         );
         let no_ocr = DesktopError::new("NO_OCR", "no Windows OCR language is installed");
-        assert!(Note::failed(&no_ocr).lead.contains("Windows Settings"));
+        let n = Note::failed(&no_ocr);
+        assert!(n.lead.contains("Windows Settings"));
+        // It names the place to go, and promises nothing ("yet").
+        assert!(n.lead.contains("Time & language"));
+        assert!(!n.title.contains("yet"));
         let down = DesktopError::new("HELPER_DOWN", "the helper is not running");
         assert_eq!(Note::failed(&down).lead, "Nothing was copied. Try again.");
         // Only the reading note has no end of its own.

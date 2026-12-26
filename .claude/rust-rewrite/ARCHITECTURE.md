@@ -868,6 +868,66 @@ A dictation never waits for a download. `voice/engine.rs`: when the chosen model
 
 `listWindows` rows carry `through: bool`: a window the mouse passes through, one that never takes focus, or one kept on top, none of which counts as hiding what is behind it. A whole-screen Find reads the windows that show, front to back (`screen_targets`), and lists nothing a window in front covers (`buried` for text, `Snapshot::hides` for a match). `State::hits` lists the front window first, and in each window the document's matches before its controls'. The words of a phrase found apart are shown only when the phrase is nowhere. Lane notes: `lanes/find-order.md`.
 
+### Liquid (lanes liquid-L1 to L9, four fix lanes, five repair lanes, two integration passes)
+
+Branch `rust/liquid`. Summary and the list of what still needs a real desktop: `lanes/liquid.md`. Per-lane
+notes: `lanes/liquid-L1.md` to `liquid-L9.md`.
+
+- **Glass.** Two new workspace crates: `glass/` (`aeval-glass`, std only, no unsafe: shrink, blur, plate)
+  and `raster/`. `src/backdrop.rs` owns the tier (live or solid, with reasons) and the `aeval-glass`
+  thread; `src/ui/glass.rs` is the controller (up to 8 slots a window, a 2.5 million pixel cap per surface,
+  stale plates clipped to the surface while a size differs); `ui/glass.slint` has the `Glass` global and
+  `GlassSurface`. A page becomes glass with one `GlassSurface` and `super::glass::attach(&ui, hwnd)` after
+  `super::create(..)`. Rule: a GlassSurface is never inside `if` or `for`; keep it and drive `visible` and
+  `on`. The platform layer tells the controller about show, hide, move, size, scale and destroy.
+- **Shadow clicks.** A layered window passes the mouse (`WS_EX_TRANSPARENT`) only while the pointer is over
+  pixels that are shadow and nothing else (`platform::Win::under`). An owner that wants click-through for
+  its own reason records it with `platform::note_through(hwnd, on)`; the buddy, the lens, the note, the
+  pill and `flags` do. `flags::note_hidden(hwnd, ok)` records whether a window could be hidden from capture; one that
+  could not gets paper.
+- **Theme.** `ui/theme.slint` holds the tokens (type steps, radii, spacing, motion, shadows), the `Motion`
+  global for easings, the shared widgets and the tooltip (`TipLayer` as a window's last child). Text on a
+  wash is ink (slate is allowed on fill-1 and fill-2, measured by
+  `ui::theme_tests::slate_reads_on_the_quiet_washes`). `build.rs` compiles with
+  `EmbedResourcesKind::EmbedFiles`: no font is embedded, text always comes from the system's vector fonts,
+  and the compiler keeps the accessible-* properties (the software renderer's own embed kind drops them);
+  `i-slint-core` is a direct dependency for its `image-decoders` and `svg` features. A control that is
+  only a wash draws `border-width: Theme.edge-width; border-color: Theme.edge;` (0 px outside a contrast
+  theme).
+- **Accessibility.** `src/a11y/`: `walk.rs` copies a page's Slint items into `tree.rs`; `provider.rs` serves
+  the copy to UI Automation as COM providers (window as fragment root; Invoke, Toggle, Value, RangeValue,
+  ExpandCollapse, SelectionItem); `hook.rs` answers `WM_GETOBJECT`, refreshes the copy while a reader
+  follows the window and raises events from the difference; `contrast.rs` puts a Windows contrast theme's
+  colours into the Theme tokens whenever a page is themed. `shell::sys::colours_changed()` is the one path
+  for a contrast or colour change (`WM_SETTINGCHANGE`, `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`).
+  `windows::announce` calls `ui::a11y::say` first, then the UIA notification.
+- **Bar.** A fixed see-through stage (`windows::layout::{BAR_MARGIN, BAR_REST, BAR_COLUMN, bar_stage}`),
+  four glass slots (orb 0, capsule 1, tray 2, layout card 3). `captureQuery` and `agentTask` run
+  `windows::on_hotkey` on the UI thread; the other shortcuts keep their worker. `windows::emit` also
+  sends a task window's `agent:begin` to the bar (`also_to_bar`); `ipc.rs` sends it once more when
+  `agent:start` answers "started", which is the only one when no task window opened. The bar keeps its
+  pending words until the start answers.
+- **Agents (Aevalsistant's work).** `src/agents/`: `cli.rs` (command line client, dispatched first in
+  `run()`), `cmd.rs` (command pipe and every decision a command comes to), `holds.rs`, `worktime.rs`,
+  `apps.rs`, `sound.rs`, `freebuff.rs`, `guide.rs`, `takeover.rs` (with `undo`), `uninstall.rs`, and
+  the existing `mod.rs`, `sessions.rs`, `native.rs`, `power.rs`, `hook.rs`, `specs.rs`, `chats.rs`,
+  `ipc.rs`. OS calls sit behind seams (`PowerOs`, `World`, `Roots`) so tests never touch power settings,
+  the registry or real agent config. Channels added to both allowlists (Settings only): `agents:apps`,
+  `watch`, `time`, `time-reset`, `release`, `cancel`, `awake {minutes, reason}`, `chime`,
+  `takeover-status`, `takeover`, `takeover-undo`. The keyboard hook (`voice/ptt.rs`) is in while voice
+  input or a card needs it; it calls `agents::alt_tab()` and `agents::escape()`.
+- **Startup and idle.** `setup` queues `finish_setup`, then `windows::boot`, `tray::init`,
+  `hotkeys::apply`; the spare answer window is created by a task posted from `boot`. One shared HTTP
+  client (`shell::http::client()`). Skills load lazily off the UI thread. The voice model warms 4 s later
+  at lowest priority and its tuned thread count is stored. No poll runs while nothing is shown: chats are
+  event driven, `flags::start_poll` is gone, high contrast and "Show animations" follow
+  `WM_SETTINGCHANGE`, which also forgets the remembered displays.
+- **Pictures.** `src/selftest/shots.rs` draws every page over a pretend desktop, bright and dark, some at
+  150 percent, into `C:/ct/native/shots/pages` (or `AEVAL_PAGE_SHOTS`): the ignored test
+  `selftest::shots::pages`; `AEVAL_SHOT_ONLY=<part of a name>` shoots a few, `AEVAL_SHOT_CONTRAST=night`
+  or `desert` shoots under a contrast theme, and `a11y/<scene>.txt` holds each scene's accessibility
+  outline (an empty one fails the run).
+
 ## The rename to Aevaleron (2.0)
 
 The app was AevalBuddy through 1.x and in the 2.0 test builds. The documents in this folder were written under that name and keep it; the code, the pages, the installer and the release files say Aevaleron. What changed, and what an upgrade from an AevalBuddy install does:

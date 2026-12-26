@@ -1,66 +1,138 @@
-// DESIGN.md v2.2 without the glass, in Aevalsistant's colours
-// (aevalsistant docs/DESIGN.md): warm paper, ink titles, slate secondary
-// text and controls, blush for what needs you, the maroon clip for what
-// destroys. Like Aevalsistant it is paper whatever Windows' app theme is
-// (ui::dark() is always false); the dark values stay for a later choice.
-// Same type ramp, radii and 4-grid spacing. Every page window sets
-// `text-scale` (Windows' text size times the app's own, ui:text-scale).
-// Contrast on paper: ink 11.2:1, slate 5.1:1, label-3 4.9:1, clip 6.1:1.
+// DESIGN.md v2.2 in Aevalsistant's colours (aevalsistant docs/DESIGN.md):
+// warm paper, ink titles, slate secondary text and controls, blush for what
+// needs you, the maroon clip for what destroys. Like Aevalsistant it is
+// paper whatever Windows' app theme is (ui::dark() is always false); the
+// dark values stay for a later choice. Every page window sets text-scale
+// (Windows' text size times the app's own, ui:text-scale).
+// Contrast on paper: ink 11.2:1, slate (label-2) 5.8:1, label-3 5.6:1,
+// clip 6.1:1.
+//
+// The rules the tokens carry (lane liquid-L2):
+// - No outlines. A surface separates by space, a tone step, then a soft
+//   shadow. hairline is for a divider inside a surface, and a gap is better.
+// - Type has five steps: 12, 14, 15, 17, 22. Nothing in between.
+// - Spacing is the 4 grid: 4, 8, 12, 16, 24, 32. Text keeps 12 px from a
+//   surface's edge. Anything pressed is at least 32 px (Theme.target).
+// - Motion has four lengths and two curves (Motion, below). Slint's own
+//   default curve is linear, so every "animate" names one.
+// - Slate (label-2, label-3, accent-text) is for text on bare glass or
+//   paper, and holds 4.5:1 there and on the two quiet washes (fill-1,
+//   fill-2) over the darkest the glass ever gets (the test
+//   ui::theme_tests::slate_reads_on_the_quiet_washes measures it). On a
+//   stronger wash (fill-3, fill-4, accent-wash) text is ink (label).
+// - Under a Windows contrast theme (high-contrast) every token takes the
+//   person's own colours, shadows go, and edge-width is 1 px: a control
+//   that is only a wash on paper draws "border-width: Theme.edge-width;
+//   border-color: Theme.edge;" so it still has a shape.
 
 export global Theme {
     in-out property <bool> dark: false;
     in-out property <float> text-scale: 1.0;
 
+    // A Windows contrast theme is on (src/a11y/contrast.rs sets this and
+    // the six colours, which are the person's own: window, text,
+    // highlight and the text on it, disabled text, links).
+    in-out property <bool> high-contrast: false;
+    in-out property <color> hc-window: #000000;
+    in-out property <color> hc-text: #FFFFFF;
+    in-out property <color> hc-highlight: #D6B4FD;
+    in-out property <color> hc-highlight-text: #2B2B2B;
+    in-out property <color> hc-gray: #A6A6A6;
+    in-out property <color> hc-link: #8080FF;
+    property <brush> hc-body: hc-window;
+    property <brush> paper-body: dark ? @linear-gradient(180deg, #2A3545 0%, #1A2331 100%) : @linear-gradient(180deg, #FFF9F6 0%, #FFF6F1 100%);
+
     // Surfaces: paper, a touch lighter for raised, the keycap tone for plates.
-    out property <color> base: dark ? #1A2331 : #FFF6F1;
-    out property <brush> body: dark ? @linear-gradient(180deg, #2A3545 0%, #1A2331 100%) : @linear-gradient(180deg, #FFF9F6 0%, #FFF6F1 100%);
-    out property <color> raised: dark ? #2A3545 : #FFFBF8;
-    out property <color> plate: dark ? #222C3B : #FBEBE3;
+    out property <color> base: high-contrast ? hc-window : dark ? #1A2331 : #FFF6F1;
+    out property <brush> body: high-contrast ? hc-body : paper-body;
+    out property <color> raised: high-contrast ? hc-window : dark ? #2A3545 : #FFFBF8;
+    out property <color> plate: high-contrast ? hc-window : dark ? #222C3B : #FBEBE3;
+    // A group of rows on a sheet (Settings): a lighter wash than the sheet.
+    // Under a contrast theme it is the window colour, set apart by its
+    // edge (edge-width, edge), like every other surface.
+    out property <color> group: high-contrast ? hc-window : dark ? #F7F3EA0D : #FFFFFF70;
 
-    // Labels: ink, slate, a softer slate.
-    out property <color> label: dark ? #F7F3EA : #3E3438;
-    out property <color> label-2: dark ? #C9D4E2 : #586C7D;
-    out property <color> label-3: dark ? #B4BFCE : #5E6F7E;
+    // Labels: ink, slate, a softer slate. The two slates are dark enough
+    // to read on fill-1 and fill-2 as well as on bare glass.
+    out property <color> label: high-contrast ? hc-text : dark ? #F7F3EA : #3E3438;
+    out property <color> label-2: high-contrast ? hc-text : dark ? #C9D4E2 : #516373;
+    out property <color> label-3: high-contrast ? hc-text : dark ? #B4BFCE : #566674;
+    // The words of a control that is switched off.
+    out property <color> disabled: high-contrast ? hc-gray : label-3;
 
-    // Fills: warm ink washes on paper (hover, pressed, chips).
-    out property <color> fill-1: dark ? #F7F3EA12 : #8E4A520A;
-    out property <color> fill-2: dark ? #F7F3EA1F : #8E4A5212;
-    out property <color> fill-3: dark ? #F7F3EA2E : #8E4A521C;
-    // Paper edge: the card hairline and separators.
-    out property <color> hairline: dark ? #F7F3EA1A : #F0DDD3;
+    // Fills: warm ink washes on paper. 1 rests (a quiet control), 2 is a
+    // control at rest or a hovered row, 3 is hover, 4 is pressed.
+    out property <color> fill-1: high-contrast ? hc-text.with-alpha(0.08) : dark ? #F7F3EA12 : #8E4A520A;
+    out property <color> fill-2: high-contrast ? hc-text.with-alpha(0.16) : dark ? #F7F3EA1F : #8E4A5212;
+    out property <color> fill-3: high-contrast ? hc-text.with-alpha(0.28) : dark ? #F7F3EA2E : #8E4A521C;
+    out property <color> fill-4: high-contrast ? hc-text.with-alpha(0.40) : dark ? #F7F3EA42 : #8E4A522B;
+    // A divider inside a surface. Not an edge: surfaces have no outline.
+    out property <color> hairline: high-contrast ? hc-text : dark ? #F7F3EA1A : #F0DDD3;
+    // The edge a control or a surface draws under a contrast theme, where
+    // a wash and a shadow no longer set it apart. No width on paper.
+    out property <length> edge-width: high-contrast ? 1px : 0px;
+    out property <color> edge: label;
 
     // Accent: slate for controls (switches, the prominent button, focus).
-    out property <color> accent: dark ? #A9C6E4 : #586C7D;
-    out property <color> accent-text: dark ? #CFE0F1 : #586C7D;
-    out property <color> on-accent: dark ? #16202D : #FFF6F1;
-    out property <color> accent-wash: dark ? #A9C6E42E : #586C7D1F;
-    out property <color> signal: dark ? #5E86B4 : #46586A;
+    out property <color> accent: high-contrast ? hc-highlight : dark ? #A9C6E4 : #586C7D;
+    out property <color> accent-hover: high-contrast ? hc-highlight : dark ? #B9D2EC : #4F6273;
+    out property <color> accent-text: high-contrast ? hc-link : dark ? #CFE0F1 : #516373;
+    out property <color> on-accent: high-contrast ? hc-highlight-text : dark ? #16202D : #FFF6F1;
+    out property <color> accent-wash: high-contrast ? hc-highlight.with-alpha(0.30) : dark ? #A9C6E42E : #586C7D1F;
+    out property <color> signal: high-contrast ? hc-highlight : dark ? #5E86B4 : #46586A;
     // Blush: the "needs you" dot and the selection.
-    out property <color> blush: #E9A9AE;
+    out property <color> blush: high-contrast ? hc-highlight : #E9A9AE;
     // Slate hair: the "done" dot, and the elbows under a session.
-    out property <color> slate-soft: dark ? #9DB0B9 : #9DB0B9;
-    out property <color> slate-mist: dark ? #586C7D : #C9D5DA;
-    out property <color> danger: dark ? #F2A0A8 : #8E4A52;
-    out property <color> focus-ring: dark ? #CFE0F1 : #586C7D;
-    out property <color> selection: dark ? #A9C6E466 : #E9A9AE66;
+    out property <color> slate-soft: high-contrast ? hc-text : dark ? #9DB0B9 : #9DB0B9;
+    out property <color> slate-mist: high-contrast ? hc-gray : dark ? #586C7D : #C9D5DA;
+    out property <color> danger: high-contrast ? hc-text : dark ? #F2A0A8 : #8E4A52;
+    out property <color> selection: high-contrast ? hc-highlight.with-alpha(0.5) : dark ? #A9C6E466 : #E9A9AE66;
 
-    // Type ramp (size / line height), scaled with the text size.
-    out property <length> meta: 12px * text-scale;
-    out property <length> caption: 13px * text-scale;
-    out property <length> row: 14px * text-scale;
-    out property <length> body-size: 15px * text-scale;
+    // Shadows are the ink, thinned: never a colour of their own. "shadow"
+    // lifts what floats (a menu, a tooltip, a card); "shadow-soft" is the
+    // small lift of a chip or a plate over a wallpaper. A contrast theme
+    // has none: the edge does that work.
+    out property <color> ink: dark ? #000000 : #3E3438;
+    out property <color> shadow: high-contrast ? transparent : ink.with-alpha(dark ? 0.45 : 0.20);
+    out property <length> shadow-blur: 24px;
+    out property <length> shadow-y: 8px;
+    out property <color> shadow-soft: high-contrast ? transparent : ink.with-alpha(dark ? 0.30 : 0.12);
+    out property <length> shadow-soft-blur: 10px;
+    out property <length> shadow-soft-y: 2px;
+
+    // The focus ring, one recipe (FocusRing below draws it): 2 px of slate,
+    // 2 px clear of the control, following its corners. Keyboard focus only.
+    out property <color> focus-ring: high-contrast ? hc-text : dark ? #CFE0F1 : #586C7D;
+    out property <length> focus-width: 2px;
+    out property <length> focus-gap: 2px;
+
+    // Type: five steps, scaled with the text size.
+    out property <length> t-caption: 12px * text-scale;
+    out property <length> t-small: 14px * text-scale;
+    out property <length> t-body: 15px * text-scale;
+    out property <length> t-title: 17px * text-scale;
+    out property <length> t-display: 22px * text-scale;
+    // The older names, each on its step. caption and code were 13 and
+    // bar-size 18; they round to the step that keeps working text at 14 or
+    // more. For a true 12 px caption use meta or t-caption.
+    out property <length> meta: t-caption;
+    out property <length> caption: t-small;
+    out property <length> row: t-small;
+    out property <length> body-size: t-body;
     out property <length> body-line: 24px * text-scale;
-    out property <length> title: 17px * text-scale;
-    out property <length> bar-size: 18px * text-scale;
-    out property <length> page: 22px * text-scale;
-    out property <length> code: 13px * text-scale;
+    out property <length> title: t-title;
+    out property <length> bar-size: t-title;
+    out property <length> page: t-display;
+    out property <length> code: t-small;
 
     out property <string> font: "Segoe UI Variable Text";
     out property <string> mono: "Cascadia Mono";
     out property <string> icons: "Segoe MDL2 Assets";
 
-    // Radii.
+    // Radii: sheets and the bar, trays, cards and menus, plates and rows,
+    // small rows, keycaps. Pills are capsules (height / 2).
     out property <length> r-sheet: 28px;
+    out property <length> r-tray: 20px;
     out property <length> r-card: 16px;
     out property <length> r-plate: 12px;
     out property <length> r-row: 8px;
@@ -74,10 +146,36 @@ export global Theme {
     out property <length> sp-5: 24px;
     out property <length> sp-6: 32px;
 
-    // Motion (ms), zero under reduced motion.
+    // The least anything pressed may measure, either way.
+    out property <length> target: 32px;
+
+    // Motion. Four lengths: fast (a press, a hover), reveal (something
+    // shows), morph (something moves or changes size), arrive (a sheet or a
+    // card comes in). Leaving is quicker than arriving: use exit.
+    // Reduced motion keeps colour and opacity changes, which carry state,
+    // and takes the travel away: morph is instant, rise is zero, and what
+    // would have slid in fades for 150 ms instead.
     in-out property <bool> reduced-motion: false;
-    out property <duration> fast: reduced-motion ? 0ms : 120ms;
+    out property <duration> fast: 120ms;
+    out property <duration> reveal: reduced-motion ? 150ms : 180ms;
     out property <duration> morph: reduced-motion ? 0ms : 240ms;
+    out property <duration> arrive: reduced-motion ? 150ms : 360ms;
+    out property <duration> exit: 120ms;
+    // How far an arriving surface travels as it fades in.
+    out property <length> rise: reduced-motion ? 0px : 8px;
+    // How long the pointer rests on a control before its name shows.
+    out property <duration> tip-delay: 400ms;
+}
+
+// The two curves. They live here and not in Theme because Theme is exported
+// to Rust, and Slint 1.19 warns on an easing in a public global ("not
+// supported yet for public API"). A global that stays inside .slint may hold
+// one, so: animate x { duration: Theme.morph; easing: Motion.glide; }
+export global Motion {
+    // Things arriving, and every hover and press: fast in, soft landing.
+    out property <easing> ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    // Things moving from one place or size to another.
+    out property <easing> glide: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 // Segoe MDL2 Assets code points.
@@ -111,43 +209,390 @@ export global Glyph {
     out property <string> more: "\u{E712}";
 }
 
-// A round, borderless icon button: a fill on hover, a ring on focus.
+// ------------------------------------------------------------- tooltips
+
+// The one tooltip a window shows at a time. A control tells it what to say
+// and where the control is (window coordinates); a TipLayer, the last child
+// of the window, draws it. Each window has its own copy of this global.
+export global Tip {
+    // A TipLayer is in this window. Without one a control draws its own
+    // tip beside itself, which other content may cover.
+    in-out property <bool> hosted: false;
+    in-out property <bool> shown: false;
+    in-out property <string> text;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <length> w;
+    in-out property <length> h;
+
+    public function show(text: string, x: length, y: length, w: length, h: length) {
+        self.text = text;
+        self.x = x;
+        self.y = y;
+        self.w = w;
+        self.h = h;
+        self.shown = true;
+    }
+
+    public function hide() {
+        self.shown = false;
+    }
+}
+
+// The tooltip itself: a small raised label, lifted by the soft ink shadow.
+component TipBubble inherits Rectangle {
+    in property <string> text;
+
+    width: tip-label.preferred-width + 2 * Theme.sp-3;
+    height: tip-label.preferred-height + 2 * Theme.sp-2;
+    border-radius: Theme.r-row;
+    background: Theme.raised;
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: Theme.shadow;
+
+    tip-label := Text {
+        text: root.text;
+        font-size: Theme.t-caption;
+        color: Theme.label;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// Put one as the LAST child of a Window: it fills the window, takes no
+// clicks, and draws the window's tooltip above everything else, kept inside
+// the window: under the control when there is room, over it when not, and
+// never past the left or right edge. In a window too short for either (a
+// bar one row tall) it goes beside the control, so it never covers the
+// thing the pointer is on.
+export component TipLayer inherits Rectangle {
+    property <length> edge: Theme.sp-2;
+    property <bool> fits-below: Tip.y + Tip.h + root.edge + bubble.height + Theme.sp-1 <= root.height;
+    property <bool> fits-above: Tip.y - root.edge - bubble.height >= Theme.sp-1;
+    property <bool> beside: !root.fits-below && !root.fits-above;
+    property <bool> fits-left: Tip.x - root.edge - bubble.width >= root.edge;
+
+    init => {
+        Tip.hosted = true;
+    }
+
+    bubble := TipBubble {
+        text: Tip.text;
+        x: root.beside
+            ? (root.fits-left ? Tip.x - root.edge - self.width : max(root.edge, min(root.width - self.width - root.edge, Tip.x + Tip.w + root.edge)))
+            : max(root.edge, min(root.width - self.width - root.edge, Tip.x + (Tip.w - self.width) / 2));
+        y: root.fits-below ? Tip.y + Tip.h + root.edge
+            : root.fits-above ? Tip.y - root.edge - self.height
+            : max(Theme.sp-1, min(root.height - self.height - Theme.sp-1, Tip.y + (Tip.h - self.height) / 2));
+        opacity: Tip.shown ? 1 : 0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+    }
+}
+
+// ---------------------------------------------------------- shared parts
+
+// The focus ring. A child of the control it rings: it fills the control and
+// draws just outside it. on: the control has keyboard focus. soft: a text
+// field, which a click focuses too and whose caret already says where the
+// keyboard is: a thinner, quieter ring hugging the field.
+export component FocusRing inherits Rectangle {
+    in property <bool> on: false;
+    // The control's own corner radius.
+    in property <length> radius: 0px;
+    in property <bool> soft: false;
+    property <length> line: root.soft ? 1.5px : Theme.focus-width;
+    property <length> out-by: root.soft ? root.line : Theme.focus-gap + Theme.focus-width;
+
+    if root.on: Rectangle {
+        x: -root.out-by;
+        y: -root.out-by;
+        width: root.width + 2 * root.out-by;
+        height: root.height + 2 * root.out-by;
+        border-radius: root.radius + root.out-by;
+        border-width: root.line;
+        border-color: root.soft ? Theme.focus-ring.with-alpha(0.6) : Theme.focus-ring;
+    }
+}
+
+// Makes any box a control, for a row or a hand-drawn button that is not one
+// of the controls below. Tab reaches it, Space or Enter presses it, a click
+// presses it, the ring shows when the keyboard is on it, and a screen
+// reader is told its name and can press it. The box draws its own look
+// from hovered and pressed; its content goes inside.
+//
+//     Pressable {
+//         label: "Open " + row.title;      // what a screen reader says
+//         radius: Theme.r-plate;           // the ring follows it
+//         background: self.pressed ? Theme.fill-4 : self.hovered ? Theme.fill-2 : transparent;
+//         clicked => { root.open(row.id); }
+//         ... the row's content ...
+//     }
+//
+// A row of a list sets "accessible-role: list-item;" and
+// "accessible-item-selected". ringed: the page moves a focus of its own
+// (the bar's Tab ring, History's marked row) and it is here now.
+export component Pressable inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> focusable: true;
+    in property <length> radius: 0px;
+    in property <bool> ringed: false;
+    callback clicked();
+    out property <bool> has-focus: press-fs.has-focus;
+    out property <bool> hovered: press-touch.has-hover;
+    out property <bool> pressed: press-touch.pressed;
+
+    border-radius: root.radius;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    // The press area: the box, or Theme.target when that is smaller.
+    press-touch := TouchArea {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: max(root.width, Theme.target);
+        height: max(root.height, Theme.target);
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    press-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled && root.focusable;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    @children
+
+    FocusRing {
+        on: root.enabled && (root.ringed || press-fs.has-focus);
+        radius: root.radius;
+    }
+}
+
+// A paper surface on another: a tone step and no outline. lifted: it floats
+// over other content (a menu, or a row over a wallpaper), so it is the
+// raised paper with the ink shadow under it.
+export component Plate inherits Rectangle {
+    in property <bool> lifted: false;
+
+    background: root.lifted ? Theme.raised : Theme.plate;
+    border-radius: Theme.r-plate;
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
+    drop-shadow-blur: root.lifted ? Theme.shadow-blur : 0px;
+    drop-shadow-offset-y: root.lifted ? Theme.shadow-y : 0px;
+    drop-shadow-color: root.lifted ? Theme.shadow : transparent;
+}
+
+// A key's name, as on the key.
+export component Keycap inherits Rectangle {
+    in property <string> text;
+
+    width: max(24px * Theme.text-scale, cap-text.preferred-width + 2 * Theme.sp-2);
+    height: cap-text.preferred-height + Theme.sp-1;
+    border-radius: Theme.r-key;
+    background: Theme.fill-2;
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
+
+    cap-text := Text {
+        text: root.text;
+        font-size: Theme.t-caption;
+        // Ink, not slate: the cap is a wash, and slate on a wash falls
+        // under 4.5:1 over a dark desktop.
+        color: Theme.label;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A divider inside a surface. Try a gap first.
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.hairline;
+}
+
+// -------------------------------------------------------------- controls
+//
+// Every control here has the same five states: rest, hover (fill-3 or a
+// shade deeper), pressed (fill-4, deeper again), focused (the ring, from the
+// keyboard only: a click never moves focus, so the field you were typing in
+// keeps it) and disabled (flat, soft words, no pointer). Tab reaches each
+// one and Space or Enter presses it; focusable: false takes it out of the
+// Tab order. The area that takes the press is at least Theme.target each
+// way, even where the drawn shape is smaller.
+
+// A round, borderless icon button. tip names it: shown after the pointer
+// rests on it (Theme.tip-delay) or when Tab lands on it, and read out as
+// its accessible label. Give every icon button a tip.
 export component IconButton inherits Rectangle {
     in property <string> glyph;
     in property <string> tip;
     in property <bool> active: false;
     in property <bool> enabled: true;
+    in property <bool> focusable: true;
     in property <length> size: 32px;
     in property <length> glyph-size: 14px;
     in property <color> tint: active ? Theme.accent-text : Theme.label-2;
     callback clicked();
     callback pressed();
     out property <bool> hovered: touch.has-hover;
+    out property <bool> has-focus: fs.has-focus;
+
+    // This button's tip is the one showing.
+    property <bool> tip-up: false;
+    // Pressed since the pointer came: the tip stays away until it leaves.
+    property <bool> tip-spent: false;
+
+    function tip-show() {
+        if (root.tip != "") {
+            root.tip-up = true;
+            Tip.show(root.tip, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+        }
+    }
+
+    function tip-hide() {
+        if (root.tip-up) {
+            root.tip-up = false;
+            Tip.hide();
+        }
+    }
 
     width: size;
     height: size;
     border-radius: self.height / 2;
-    background: !enabled ? transparent : touch.pressed ? Theme.fill-3 : touch.has-hover || active ? Theme.fill-2 : transparent;
-    animate background { duration: Theme.fast; }
+    background: !enabled ? transparent
+        : touch.pressed ? Theme.fill-4
+        : active ? Theme.accent-wash
+        : touch.has-hover ? Theme.fill-3
+        : transparent;
+    // Under a contrast theme "on" is an edge as well as a wash.
+    border-width: root.active ? Theme.edge-width : 0px;
+    border-color: Theme.edge;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     Text {
         text: root.glyph;
         font-family: Theme.icons;
         font-size: root.glyph-size * Theme.text-scale;
-        color: root.enabled ? root.tint : Theme.label-3;
+        // On its wash (hovered, pressed, active) the glyph is ink: slate
+        // on a wash falls under 4.5:1.
+        color: !root.enabled ? Theme.disabled : touch.pressed || touch.has-hover || root.active ? Theme.label : root.tint;
+        // A contrast theme has its own disabled colour (GrayText); fading
+        // that too would take it under 3:1.
+        opacity: root.enabled || Theme.high-contrast ? 1 : 0.5;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
     }
 
+    FocusRing {
+        on: fs.has-focus;
+        radius: root.border-radius;
+    }
+
+    Timer {
+        interval: Theme.tip-delay;
+        running: root.enabled && root.tip != "" && touch.has-hover && !root.tip-up && !root.tip-spent;
+        triggered => {
+            root.tip-show();
+        }
+    }
+
+    // The press area: the drawn circle, or Theme.target when that is smaller.
     touch := TouchArea {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: max(root.width, Theme.target);
+        height: max(root.height, Theme.target);
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            root.clicked();
+        }
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.tip-spent = true;
+                root.tip-hide();
                 root.pressed();
             }
         }
+        changed has-hover => {
+            if (!self.has-hover) {
+                root.tip-spent = false;
+                if (!fs.has-focus) {
+                    root.tip-hide();
+                }
+            }
+        }
+    }
+
+    fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled && root.focusable;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        changed has-focus => {
+            if (self.has-focus) {
+                root.tip-show();
+            } else {
+                root.tip-hide();
+            }
+        }
+    }
+
+    // No TipLayer in this window: the tip sits over the button, flush with
+    // its right edge (or its left, near the window's left edge); with no
+    // room over it, beside it. All of that from the button's own place,
+    // since a control cannot see how big its window is.
+    if root.tip-up && !Tip.hosted: TipBubble {
+        property <bool> over: root.absolute-position.y >= self.height + Theme.sp-2 + Theme.sp-1;
+        property <bool> leftwards: root.absolute-position.x + root.width >= self.width + Theme.sp-2;
+        property <bool> beside-left: root.absolute-position.x >= self.width + 2 * Theme.sp-2;
+        text: root.tip;
+        x: self.over ? (self.leftwards ? root.width - self.width : 0px)
+            : self.beside-left ? -self.width - Theme.sp-2 : root.width + Theme.sp-2;
+        y: self.over ? -self.height - Theme.sp-2 : (root.height - self.height) / 2;
     }
 }
 
@@ -156,24 +601,67 @@ export component Chip inherits Rectangle {
     in property <string> text;
     in property <string> glyph;
     in property <string> trailing;
+    // Names the trailing button, as IconButton's tip does.
+    in property <string> trailing-tip;
     in property <bool> prominent: false;
-    // On a see-through window (the bar's suggestions): paper under it and
-    // the paper edge round it, so it reads over any wallpaper.
+    // On a see-through window with no surface under it (a suggestion over
+    // the wallpaper): raised paper and the small ink shadow, so it reads
+    // over anything.
     in property <bool> solid: false;
+    in property <bool> enabled: true;
+    in property <bool> focusable: true;
     callback clicked();
     callback trailing-clicked();
+    out property <bool> has-focus: chip-fs.has-focus;
 
-    height: 28px * Theme.text-scale;
+    height: Theme.target * Theme.text-scale;
     border-radius: self.height / 2;
-    border-width: solid ? 1px : 0px;
-    border-color: Theme.hairline;
-    background: solid ? (chip-touch.has-hover ? Theme.plate : Theme.base)
-        : prominent ? Theme.accent-wash : chip-touch.has-hover ? Theme.fill-3 : Theme.fill-2;
-    animate background { duration: Theme.fast; }
+    background: solid ? (chip-touch.pressed ? Theme.plate : chip-touch.has-hover ? Theme.base : Theme.raised)
+        : prominent ? (chip-touch.pressed ? Theme.fill-4 : Theme.accent-wash)
+        : chip-touch.pressed ? Theme.fill-4
+        : chip-touch.has-hover ? Theme.fill-3
+        : Theme.fill-2;
+    drop-shadow-blur: solid ? Theme.shadow-soft-blur : 0px;
+    drop-shadow-offset-y: solid ? Theme.shadow-soft-y : 0px;
+    drop-shadow-color: solid ? Theme.shadow-soft : transparent;
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    FocusRing {
+        on: chip-fs.has-focus;
+        radius: root.border-radius;
+    }
 
     chip-touch := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    chip-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled && root.focusable;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 
     HorizontalLayout {
@@ -185,70 +673,145 @@ export component Chip inherits Rectangle {
             text: root.glyph;
             font-family: Theme.icons;
             font-size: 12px * Theme.text-scale;
-            color: Theme.accent-text;
+            // A chip is a wash: its glyph and words are ink (slate on a
+            // wash falls under 4.5:1). prominent shows by the wash and the
+            // weight.
+            color: root.solid ? Theme.accent-text : Theme.label;
             vertical-alignment: center;
+            accessible-role: none;
         }
         Text {
             text: root.text;
-            font-size: Theme.caption;
-            color: prominent ? Theme.accent-text : Theme.label;
+            font-size: Theme.t-small;
+            font-weight: root.prominent ? 600 : 400;
+            color: !root.enabled ? Theme.disabled : Theme.label;
             vertical-alignment: center;
             overflow: elide;
+            accessible-role: none;
         }
-        if root.trailing != "": IconButton {
-            glyph: root.trailing;
-            size: 22px * Theme.text-scale;
-            glyph-size: 10px;
-            clicked => { root.trailing-clicked(); }
+        if root.trailing != "": VerticalLayout {
+            alignment: center;
+            IconButton {
+                glyph: root.trailing;
+                tip: root.trailing-tip;
+                size: 24px * Theme.text-scale;
+                glyph-size: 10px;
+                enabled: root.enabled;
+                clicked => {
+                    root.trailing-clicked();
+                }
+            }
         }
     }
 }
 
-// A text button: plain, or prominent (the accent fill).
+// A text button: plain, prominent (the accent fill) or danger (the clip's
+// words). focused: a page that moves focus itself lights the ring.
 export component Button inherits Rectangle {
     in property <string> text;
     in property <bool> prominent: false;
     in property <bool> danger: false;
     in property <bool> enabled: true;
+    in property <bool> focusable: true;
+    in property <bool> focused: false;
     callback clicked();
+    out property <bool> has-focus: btn-fs.has-focus;
 
     min-width: label.preferred-width + 2 * Theme.sp-4;
-    height: 32px * Theme.text-scale;
+    height: Theme.target * Theme.text-scale;
     border-radius: self.height / 2;
-    background: !enabled ? Theme.fill-1 : prominent ? (btn-touch.pressed ? Theme.signal : Theme.accent) : btn-touch.pressed ? Theme.fill-3 : btn-touch.has-hover ? Theme.fill-3 : Theme.fill-2;
-    animate background { duration: Theme.fast; }
+    background: !enabled ? Theme.fill-1
+        : prominent ? (btn-touch.pressed ? Theme.signal : btn-touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : btn-touch.pressed ? Theme.fill-4
+        : btn-touch.has-hover ? Theme.fill-3
+        : Theme.fill-2;
+    border-width: Theme.edge-width;
+    border-color: root.enabled ? Theme.edge : Theme.disabled;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     label := Text {
         text: root.text;
-        font-size: Theme.row;
+        font-size: Theme.t-small;
         font-weight: 600;
-        color: !root.enabled ? Theme.label-3 : root.prominent ? Theme.on-accent : root.danger ? Theme.danger : Theme.label;
+        color: !root.enabled ? Theme.disabled : root.prominent ? Theme.on-accent : root.danger ? Theme.danger : Theme.label;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    FocusRing {
+        on: root.enabled && (root.focused || btn-fs.has-focus);
+        radius: root.border-radius;
     }
 
     btn-touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    btn-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled && root.focusable;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 }
 
 // One row of a menu: a label, optional key hints, a check when chosen.
+// selected: the row the arrow keys are on.
 export component MenuRow inherits Rectangle {
     in property <string> text;
     in property <string> keys;
     in property <bool> selected: false;
     in property <bool> checked: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     height: 36px * Theme.text-scale;
     border-radius: Theme.r-row;
-    background: selected || row-touch.has-hover ? Theme.fill-2 : transparent;
+    background: !enabled ? transparent
+        : row-touch.pressed ? Theme.fill-4
+        : selected || row-touch.has-hover ? Theme.fill-2
+        : transparent;
+    border-width: root.selected ? Theme.edge-width : 0px;
+    border-color: Theme.edge;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: list-item;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     row-touch := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            root.clicked();
+        }
     }
 
     HorizontalLayout {
@@ -257,17 +820,19 @@ export component MenuRow inherits Rectangle {
         spacing: Theme.sp-3;
         Text {
             text: root.text;
-            font-size: Theme.row;
-            color: Theme.label;
+            font-size: Theme.t-small;
+            color: root.enabled ? Theme.label : Theme.disabled;
             vertical-alignment: center;
             horizontal-stretch: 1;
             overflow: elide;
+            accessible-role: none;
         }
         if root.keys != "": Text {
             text: root.keys;
-            font-size: Theme.meta;
-            color: Theme.label-3;
+            font-size: Theme.t-caption;
+            color: !root.enabled ? Theme.disabled : root.selected || row-touch.has-hover ? Theme.label : Theme.label-3;
             vertical-alignment: center;
+            accessible-role: none;
         }
         Text {
             text: root.checked ? Glyph.check : "";
@@ -276,6 +841,7 @@ export component MenuRow inherits Rectangle {
             color: Theme.accent-text;
             vertical-alignment: center;
             width: 14px * Theme.text-scale;
+            accessible-role: none;
         }
     }
 }

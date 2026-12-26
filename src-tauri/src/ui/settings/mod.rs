@@ -5,18 +5,28 @@
 //! failover, the models and their pickers), `prefs` (answer style, task
 //! permissions, history, shortcuts, text size, startup, the round button,
 //! updates, bar position, the tour), `voice` (dictation, the wake word,
-//! transcription, language, microphone, cleanup), the coding agents and
-//! the private apps list. The glass slider is gone with the glass.
+//! transcription, language, microphone, cleanup, the private apps list),
+//! `agents` (the coding agents: all of what Aevalsistant's settings did),
+//! and here the glass slider, the pickers, the keys and Quit.
 //!
 //! The page is SettingsWindow (ui/settings.slint) and its state the
 //! SettingsState global; Rust owns every value and the controls call back.
 //!
+//! A page's data is read the first time the page comes near the part of
+//! the column on screen (`page_seen`), not when the window opens: only
+//! `settings:get` is read at once. Coming back to the window re-reads the
+//! pages that were seen.
+//!
 //! Keys (the hook sees them before Slint): while a shortcut is recorded,
-//! every key goes to it; while a picker is open, arrows, Home, End, Enter,
-//! Esc and type-ahead work its list; F1 goes to Shortcuts; Alt+Up and
-//! Alt+Down move the open provider; PageUp and PageDown scroll; Esc closes
-//! the picker, the drag, the remove question, the delete-all question, the
-//! open row, then the window.
+//! every key goes to it; while a picker is open, arrows, Home, End, Enter
+//! and Esc work its list, and typing jumps to a name (or goes to the
+//! picker's filter field when it has one); while the app picker is open,
+//! Up, Down, Enter and Esc are its own; F1 goes to Shortcuts; Alt+Up and
+//! Alt+Down move the open provider; PageUp and PageDown scroll, Ctrl+Home
+//! and Ctrl+End go to the ends; Esc closes the picker, the app picker, the
+//! drag, the questions (quit, reset times, remove, delete all), the open
+//! row, then the window. Everything else reaches the control that has the
+//! keyboard: Tab moves, Space and Enter press, the arrows change a choice.
 //!
 //! Probe keys (`Page::probe`):
 //! - `"text"`: what the page says (summaries, provider rows, statuses,
@@ -28,12 +38,13 @@
 //! - `"shortcuts"`: action -> the accelerator shown (object of strings;
 //!   "Not set" for none, "Press keys" while it is being recorded).
 
+mod agents;
 mod prefs;
 mod providers;
 mod voice;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -147,6 +158,48 @@ pub(super) fn clock(ms: f64) -> String {
     local(ms).map_or_else(String::new, |d| d.format("%H:%M").to_string())
 }
 
+/// The five stops of the glass slider, by the amount each stands for.
+const GLASS_STOPS: [&str; 5] = ["None", "Frosted", "Soft", "Liquid", "Very liquid"];
+
+/// The stop a glass amount is nearest to.
+fn glass_name(k: f32) -> &'static str {
+    GLASS_STOPS[((k.clamp(0.0, 1.0) * 4.0).round() as usize).min(4)]
+}
+
+/// The line under the glass slider: what the slider does, or why the glass
+/// is solid although the slider asks for more. `solid_choice` is the older
+/// "solid surfaces" setting, which the slider replaces.
+fn glass_note(k: f32, solid: bool, reasons: &[&str], solid_choice: bool) -> String {
+    if k <= 0.0 {
+        return "No glass: every window is plain paper.".into();
+    }
+    if !solid {
+        return "How much of the desktop shows through Aevaleron's windows.".into();
+    }
+    let why = if reasons.contains(&"high-contrast") {
+        "Windows high contrast is on"
+    } else if reasons.contains(&"capture-visible") {
+        "this version of Windows cannot keep Aevaleron's own windows out of the picture it takes of the desktop"
+    } else if reasons.contains(&"private-app") {
+        "a private app is in front"
+    } else if reasons.contains(&"capture-failed") {
+        "the desktop could not be read; Aevaleron tries again every 30 seconds"
+    } else if solid_choice {
+        "solid windows were chosen in an earlier version; move the slider to bring the glass back"
+    } else {
+        "the first picture of the desktop has not arrived yet"
+    };
+    format!("The glass is solid for now: {why}.")
+}
+
+/// The first name that starts with what was typed (both in lower case).
+fn type_ahead<'a>(names: impl Iterator<Item = &'a str>, typed: &str) -> Option<usize> {
+    let typed = typed.to_lowercase();
+    names
+        .into_iter()
+        .position(|n| n.to_lowercase().starts_with(&typed))
+}
+
 /// Settings' own state; the parts each section keeps are in its module.
 #[derive(Default)]
 struct State {
@@ -154,6 +207,13 @@ struct State {
     data: Value,
     prov: providers::Providers,
     voice: voice::Voice,
+    agents: agents::Agents,
+    /// The pages whose data has been read (`page_seen`).
+    seen: HashSet<String>,
+    /// What the open picker's filter field holds.
+    filter: String,
+    /// The glass amount last sent, so a drag sends each value once.
+    glass_sent: Option<f32>,
     /// The global shortcut being recorded.
     capturing: Option<String>,
     /// The shortcut the "Free now" chords are offered for.
@@ -183,6 +243,9 @@ pub struct SettingsPage {
 impl SettingsPage {
     pub fn new(label: &str, spec: platform::Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, SettingsWindow::new)?;
+        // glass lane: Settings draws no glass yet; this is the connection
+        // every other page already has, so a GlassSurface here just works.
+        super::glass::attach(&ui, hwnd);
         let prov_model = Rc::new(VecModel::<SetProvRow>::default());
         ui.global::<SettingsState>()
             .set_providers(ModelRc::from(prov_model.clone()));
@@ -223,10 +286,11 @@ impl SettingsPage {
                     p.render_providers();
                 }
             });
+        // Everything on the first page, and what the others show before
+        // their own data arrives. The rest is read as pages come into view.
+        page.st.borrow_mut().seen.insert("pg-providers".into());
         page.load();
-        page.voice_load();
-        page.watch_load();
-        page.privacy_load();
+        page.render_glass(&crate::backdrop::tier_payload());
         Ok(page)
     }
 
@@ -247,10 +311,32 @@ impl SettingsPage {
         let me = self.me.clone();
         self.ui.on_quit_clicked(move || {
             if let Some(p) = me.upgrade() {
-                p.send("app:quit", Value::Null);
+                p.quit_asked();
+            }
+        });
+        let me = self.me.clone();
+        self.ui.on_near_changed(move |near| {
+            if let Some(p) = me.upgrade() {
+                p.pages_near(&near);
             }
         });
         let s = self.s();
+        let me = self.me.clone();
+        s.on_reveal(move |y, h| {
+            if let Some(p) = me.upgrade() {
+                p.ui.invoke_reveal(y, h);
+            }
+        });
+        let me = self.me.clone();
+        s.on_text_edited(move |what, t| {
+            if let Some(p) = me.upgrade() {
+                match what.as_str() {
+                    "combo-filter" => p.combo_filter(&t),
+                    "app-search" => p.picker_search(&t),
+                    _ => {}
+                }
+            }
+        });
         let me = self.me.clone();
         s.on_act(move |what, arg| {
             if let Some(p) = me.upgrade() {
@@ -403,6 +489,122 @@ impl SettingsPage {
         let s = self.s();
         s.set_combo_open(SharedString::new());
         s.set_combo_mark(-1);
+        // A list that was narrowed is whole again the next time it opens.
+        let narrowed = !std::mem::take(&mut self.st.borrow_mut().filter).is_empty();
+        if narrowed {
+            self.sync_pickers();
+        }
+    }
+
+    // ----------------------------------------------------- lazy pages
+
+    /// Whether a page's data has been read.
+    pub(super) fn seen(&self, page: &str) -> bool {
+        self.st.borrow().seen.contains(page)
+    }
+
+    /// The pages near the part of the column on screen: each reads its
+    /// data the first time it is one of them.
+    fn pages_near(&self, near: &str) {
+        for id in near.split_whitespace() {
+            let first = self.st.borrow_mut().seen.insert(id.to_string());
+            if first {
+                self.page_seen(id);
+            }
+        }
+    }
+
+    fn page_seen(&self, id: &str) {
+        match id {
+            "pg-models" => self.reload_pickers(),
+            "pg-voice" => self.voice_load(),
+            "pg-watch" => self.watch_load(),
+            "pg-privacy" => self.privacy_load(),
+            _ => {}
+        }
+    }
+
+    // ----------------------------------------------------------- quit
+
+    /// Quit, from the footer. While agents work, a watched app is open or
+    /// something holds the PC awake, it asks first: quitting ends all of
+    /// that.
+    fn quit_asked(&self) {
+        self.call("agents:get", Value::Null, 3000, |p, r| {
+            match r.value().and_then(SettingsPage::quit_question) {
+                Some(q) => {
+                    p.s().set_quit_ask(q.as_str().into());
+                    p.announce(&q, "assertive");
+                }
+                None => p.send("app:quit", Value::Null),
+            }
+        });
+    }
+
+    // ---------------------------------------------------------- glass
+
+    /// The slider's place and the line under it, from the stored amount
+    /// and the tier (`glass:tier`, or the answer to `settings:set-glass`).
+    fn render_glass(&self, tier: &Value) {
+        let s = self.s();
+        let k = if tier["intensity"].is_number() {
+            num(tier, "intensity") as f32
+        } else {
+            s.get_glass()
+        };
+        s.set_glass(k);
+        s.set_glass_name(glass_name(k).into());
+        let reasons: Vec<&str> = tier["reasons"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let solid_choice = text(&self.st.borrow().data, "surface") == "solid";
+        s.set_glass_note(
+            glass_note(k, text(tier, "tier") == "solid", &reasons, solid_choice).into(),
+        );
+    }
+
+    /// The slider moved: the look follows at once, each value sent once.
+    fn slide_glass(&self, v: f32, done: bool) {
+        let v = (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        let s = self.s();
+        s.set_glass(v);
+        s.set_glass_name(glass_name(v).into());
+        let fresh = self.st.borrow_mut().glass_sent.replace(v) != Some(v);
+        if fresh {
+            self.call(
+                "settings:set-glass",
+                json!({ "glassIntensity": v }),
+                0,
+                |p, r| {
+                    if let Some(v) = r.value() {
+                        let mut tier = v["glass"].clone();
+                        tier["intensity"] = v["glassIntensity"].clone();
+                        p.st.borrow_mut().data["glassIntensity"] = v["glassIntensity"].clone();
+                        p.render_glass(&tier);
+                    }
+                },
+            );
+        }
+        // An older "solid" choice would keep the glass solid whatever the
+        // slider says: asking for glass takes it back.
+        let solid_choice = text(&self.st.borrow().data, "surface") == "solid";
+        if done && v > 0.0 && solid_choice {
+            self.call(
+                "settings:set-surface",
+                json!({ "surface": "auto" }),
+                0,
+                |p, r| {
+                    if let Some(v) = r.value() {
+                        p.st.borrow_mut().data["surface"] = v["surface"].clone();
+                        p.render_glass(&crate::backdrop::tier_payload());
+                    }
+                },
+            );
+        }
+        if done {
+            self.announce(&format!("Glass: {}.", glass_name(v)), "polite");
+        }
     }
 
     fn open_row(&self, id: &str) {
@@ -415,6 +617,27 @@ impl SettingsPage {
     fn on_act(&self, what: &str, arg: &str) {
         match what {
             "combo" => self.combo_toggle(arg),
+            "quit-answer" => {
+                self.s().set_quit_ask(SharedString::new());
+                if arg == "yes" {
+                    self.send("app:quit", Value::Null);
+                }
+            }
+            "app-picker" => {
+                if arg == "open" {
+                    self.picker_open();
+                } else {
+                    self.picker_close();
+                }
+            }
+            "app-toggle" => self.picker_toggle(arg),
+            "app-remove" => self.app_set(arg, None),
+            "hold-start" => self.hold_start(),
+            "hold-release" => self.hold_release(arg),
+            "watch-cancel" => self.watch_cancel(),
+            "takeover" => self.takeover_run(),
+            "chime" => self.watch_chime(arg == "needs"),
+            "time-reset" => self.time_reset(arg),
             "open-url" => {
                 if !arg.is_empty() {
                     self.send("open-external", json!({ "url": arg }));
@@ -429,10 +652,6 @@ impl SettingsPage {
             "voice-hotkey" => self.voice_hotkey_button(),
             "voice-engine" => self.voice_engine(arg),
             "voice-download" => self.voice_download(),
-            "card-time" => {
-                let n: i64 = arg.parse().unwrap_or(1);
-                self.watch_save(json!({ "cardTime": n }));
-            }
             "watch-test" => self.watch_test(),
             "open-history" => self.send("overlay:open-history", Value::Null),
             "clear-history" => self.history_confirm_open(),
@@ -446,7 +665,10 @@ impl SettingsPage {
             "update-check" => self.update_check(),
             "edit-position" => self.send("hud:enter", Value::Null),
             "replay-tour" => self.send("tour:replay", Value::Null),
-            _ => {}
+            // The segments of the Coding agents page.
+            _ => {
+                self.watch_choice(what, arg);
+            }
         }
     }
 
@@ -468,6 +690,8 @@ impl SettingsPage {
             _ => {
                 if let Some(id) = what.strip_prefix("agent:") {
                     self.watch_agent(id, on);
+                } else if let Some(name) = what.strip_prefix("app:") {
+                    self.app_set(name, Some(on));
                 } else {
                     // The rest are the coding agents' preferences, by name.
                     self.watch_pref(what, on);
@@ -486,6 +710,7 @@ impl SettingsPage {
                 }
             }
             "text-scale" => self.slide_text_scale(v.round()),
+            "glass" => self.slide_glass(v, done),
             _ => {}
         }
     }
@@ -501,7 +726,12 @@ impl SettingsPage {
                 self.close_combos();
                 self.voice_save(json!({ "device": id }));
             }
-            _ => {}
+            _ => {
+                if let Some(role) = cid.strip_prefix("role-") {
+                    self.close_combos();
+                    self.role_pick(role, id);
+                }
+            }
         }
     }
 
@@ -512,8 +742,31 @@ impl SettingsPage {
         match cid {
             "model" | "brain" | "agent" => self.model_rows(cid),
             "language" | "mic" => self.voice_rows(cid),
-            _ => Vec::new(),
+            _ => cid
+                .strip_prefix("role-")
+                .map(|role| self.role_rows(role))
+                .unwrap_or_default(),
         }
+    }
+
+    /// Whether a picker has a filter field (the three model lists, which
+    /// are long). Typing goes to the field, not to type-ahead.
+    fn combo_filters(cid: &str) -> bool {
+        matches!(cid, "model" | "brain" | "agent")
+    }
+
+    /// The open picker's filter field changed: the list narrows to what
+    /// matches, and the first match is marked.
+    fn combo_filter(&self, typed: &str) {
+        let cid = self.s().get_combo_open().to_string();
+        if !Self::combo_filters(&cid) {
+            return;
+        }
+        self.st.borrow_mut().filter = typed.to_string();
+        self.sync_pickers();
+        let rows = self.combo_rows(&cid);
+        let first = rows.iter().position(|(h, _, _)| !*h);
+        self.combo_mark(&rows, first.map_or(-1, |i| i as i32));
     }
 
     fn combo_toggle(&self, cid: &str) {
@@ -522,8 +775,16 @@ impl SettingsPage {
             self.close_combos();
             return;
         }
+        // Each opening starts from the whole list.
+        let narrowed = !std::mem::take(&mut self.st.borrow_mut().filter).is_empty();
+        if narrowed {
+            self.sync_pickers();
+        }
         let rows = self.combo_rows(cid);
-        let checked = self.combo_checked(cid);
+        let checked = match cid.strip_prefix("role-") {
+            Some(role) => self.role_checked(role),
+            None => self.combo_checked(cid),
+        };
         let at = rows
             .iter()
             .position(|(h, id, _)| !*h && *id == checked)
@@ -548,7 +809,14 @@ impl SettingsPage {
         let cid = self.s().get_combo_open().to_string();
         let rows = self.combo_rows(&cid);
         let opts: Vec<usize> = (0..rows.len()).filter(|&i| !rows[i].0).collect();
+        let filters = Self::combo_filters(&cid);
         if opts.is_empty() {
+            // Nothing matches the filter: Esc still closes, the rest is
+            // the field's.
+            if k.vk == 0x1B {
+                self.close_combos();
+                return true;
+            }
             return false;
         }
         let mark = self.s().get_combo_mark();
@@ -557,6 +825,9 @@ impl SettingsPage {
         match k.vk {
             0x28 => go(pos.map_or(0, |p| (p + 1) % opts.len())),
             0x26 => go(pos.map_or(opts.len() - 1, |p| (p + opts.len() - 1) % opts.len())),
+            // Home, End and Space belong to the filter field when there is
+            // one: they move its caret and type a space.
+            0x24 | 0x23 | 0x20 if filters => return false,
             0x24 => go(0),
             0x23 => go(opts.len() - 1),
             0x0D | 0x20 => {
@@ -571,7 +842,7 @@ impl SettingsPage {
                 return false;
             }
             _ => {
-                let Some(ch) = k.ch.filter(|_| !k.ctrl && !k.alt && !k.meta) else {
+                let Some(ch) = k.ch.filter(|_| !k.ctrl && !k.alt && !k.meta && !filters) else {
                     return false;
                 };
                 // The first option whose name starts with what was typed.
@@ -583,13 +854,13 @@ impl SettingsPage {
                     if fresh {
                         st.typed.clear();
                     }
-                    st.typed.push(ch);
+                    // Names are compared in lower case, so the typed
+                    // letter is too: Shift or Caps Lock still finds it.
+                    st.typed.extend(ch.to_lowercase());
                     st.typed_at = Some(Instant::now());
                     st.typed.clone()
                 };
-                let hit = opts
-                    .iter()
-                    .position(|&i| rows[i].2.to_lowercase().starts_with(&typed));
+                let hit = type_ahead(opts.iter().map(|&i| rows[i].2.as_str()), &typed);
                 if let Some(h) = hit {
                     go(h);
                 }
@@ -612,6 +883,9 @@ impl SettingsPage {
         if !self.s().get_combo_open().is_empty() && self.combo_key(k) {
             return true;
         }
+        if self.picker_is_open() && self.picker_key(k) {
+            return true;
+        }
         let plain = !k.ctrl && !k.alt && !k.meta;
         match k.vk {
             0x70 if plain => {
@@ -631,6 +905,16 @@ impl SettingsPage {
                 self.ui.invoke_scroll_by(400.0);
                 true
             }
+            // Ctrl+Home and Ctrl+End: the ends of the column. Plain Home
+            // and End stay with the field or slider that has the keyboard.
+            0x24 if k.ctrl && !k.alt => {
+                self.ui.invoke_scroll_by(-1_000_000.0);
+                true
+            }
+            0x23 if k.ctrl && !k.alt => {
+                self.ui.invoke_scroll_by(1_000_000.0);
+                true
+            }
             _ => false,
         }
     }
@@ -639,6 +923,18 @@ impl SettingsPage {
         let s = self.s();
         if !s.get_combo_open().is_empty() {
             self.close_combos();
+            return;
+        }
+        if self.picker_is_open() {
+            self.picker_close();
+            return;
+        }
+        if !s.get_quit_ask().is_empty() {
+            s.set_quit_ask(SharedString::new());
+            return;
+        }
+        if self.time_confirming() {
+            self.time_reset("no");
             return;
         }
         if !s.get_drag_id().is_empty() {
@@ -693,13 +989,15 @@ impl SettingsPage {
             | "sec-voice-cleanup"
             | "sec-voice-privacy"
             | "sec-voice-credits" => "pg-voice",
-            "sec-watch-agents" | "sec-watch-awake" | "sec-watch-cards" => "pg-watch",
+            "sec-watch-agents" | "sec-watch-awake" | "sec-watch-cards" | "sec-watch-sound"
+            | "sec-watch-time" => "pg-watch",
             "sec-recipients" | "sec-history" | "sec-private" | "sec-share" => "pg-privacy",
             "sec-shortcuts" => "pg-shortcuts",
             "sec-text-size" | "sec-startup" | "sec-button" | "sec-about" | "sec-layout"
             | "sec-tour" => "pg-general",
             _ => return,
         };
+        // The rest are on their page's face: there is no row to open.
         let opens = !matches!(
             id,
             "sec-voice-privacy"
@@ -708,6 +1006,11 @@ impl SettingsPage {
                 | "sec-share"
                 | "sec-layout"
                 | "sec-tour"
+                | "sec-watch-agents"
+                | "sec-shortcuts"
+                | "sec-text-size"
+                | "sec-startup"
+                | "sec-button"
         );
         if opens {
             if matches!(id, "sec-model" | "sec-brain" | "sec-agent-model") {
@@ -751,7 +1054,10 @@ impl SettingsPage {
             s.get_mic_summary(),
             s.get_cleanup_summary(),
             s.get_watch_summary(),
+            s.get_watch_live(),
             s.get_watch_status(),
+            s.get_glass_name(),
+            s.get_glass_note(),
             s.get_awake_summary(),
             s.get_cards_summary(),
             s.get_recipients(),
@@ -810,6 +1116,8 @@ impl super::Page for SettingsPage {
             "agents:state" => {
                 self.watch_take(payload);
             }
+            "agents:live" => self.watch_live(payload),
+            "glass:tier" => self.render_glass(payload),
             "buddy:watch" => {
                 self.st.borrow_mut().watching = !payload["selector"].is_null();
             }
@@ -818,11 +1126,20 @@ impl super::Page for SettingsPage {
             "buddy:resolve" => self.send("buddy:resolve-result", json!({ "found": false })),
             FOCUSED => {
                 self.check_clipboard_key();
-                if self.st.borrow().voice.chord.is_none() {
+                // Only the pages that were looked at are read again.
+                if self.seen("pg-voice") && self.st.borrow().voice.chord.is_none() {
                     self.voice_load();
                 }
-                self.watch_load();
-                self.privacy_load();
+                if self.seen("pg-watch") {
+                    self.watch_load();
+                }
+                if self.seen("pg-privacy") {
+                    self.privacy_load();
+                }
+                // A window that was laid out while hidden says now which
+                // pages are in view.
+                let near = self.ui.get_near();
+                self.pages_near(&near);
             }
             _ => {}
         }
@@ -870,5 +1187,43 @@ impl super::Page for SettingsPage {
         for t in self.statuses.borrow().values() {
             t.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_glass_slider_names_its_five_stops() {
+        assert_eq!(glass_name(0.0), "None");
+        assert_eq!(glass_name(0.25), "Frosted");
+        assert_eq!(glass_name(0.5), "Soft");
+        assert_eq!(glass_name(0.75), "Liquid");
+        assert_eq!(glass_name(1.0), "Very liquid");
+        // Between two stops, the nearer one.
+        assert_eq!(glass_name(0.6), "Soft");
+        assert_eq!(glass_name(0.9), "Very liquid");
+    }
+
+    #[test]
+    fn the_glass_line_says_why_the_glass_is_solid() {
+        assert!(glass_note(0.0, true, &[], false).starts_with("No glass"));
+        assert!(glass_note(0.75, false, &[], false).starts_with("How much"));
+        assert!(glass_note(0.75, true, &["high-contrast"], false).contains("high contrast"));
+        assert!(glass_note(0.75, true, &["private-app"], false).contains("private app"));
+        assert!(glass_note(0.75, true, &["capture-failed"], false).contains("30 seconds"));
+        assert!(glass_note(0.75, true, &["capture-visible"], false).contains("version of Windows"));
+        assert!(glass_note(0.75, true, &[], true).contains("earlier version"));
+        assert!(glass_note(0.75, true, &[], false).contains("not arrived"));
+    }
+
+    #[test]
+    fn type_ahead_finds_a_name_whatever_the_case_typed() {
+        let names = ["Claude Sonnet", "GPT-4o", "Llama 3.3"];
+        assert_eq!(type_ahead(names.iter().copied(), "l"), Some(2));
+        assert_eq!(type_ahead(names.iter().copied(), "L"), Some(2));
+        assert_eq!(type_ahead(names.iter().copied(), "GP"), Some(1));
+        assert_eq!(type_ahead(names.iter().copied(), "x"), None);
     }
 }

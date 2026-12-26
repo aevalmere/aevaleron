@@ -1,10 +1,12 @@
 // The lens (renderer/lens.html): while the agent runs, a 2 px frame in the
 // signal blue just inside the edges of the display it controls, with a dark
 // outer line so it still reads on a dark editor, and its chip at the top
-// centre. Solid, not glowing, not pulsing: it is information. The window is
-// see-through and click-through.
+// centre. Solid, not glowing, not pulsing: it is information. The chip is
+// a thin glass capsule; the frame stays solid so it reads on anything. The
+// window is see-through and click-through.
 
-import { Theme } from "theme.slint";
+import { Theme, Motion } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 
 export component LensWindow inherits Window {
     background: transparent;
@@ -22,7 +24,7 @@ export component LensWindow inherits Window {
         border-width: 1px;
         border-color: #00000080;
         opacity: root.frame-on ? 1 : 0;
-        animate opacity { duration: Theme.fast; }
+        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
 
         Rectangle {
             x: 1px;
@@ -35,19 +37,22 @@ export component LensWindow inherits Window {
         }
     }
 
-    Rectangle {
+    GlassSurface {
+        property <bool> up: root.frame-on && root.chip != "";
+
+        slot: 0;
+        on: self.up;
         x: (root.width - self.width) / 2;
         y: Theme.sp-3;
-        width: chip-text.preferred-width + 2 * Theme.sp-3;
-        height: chip-text.preferred-height + 2 * Theme.sp-2;
-        border-radius: self.height / 2;
-        background: Theme.raised;
-        opacity: root.frame-on && root.chip != "" ? 1 : 0;
-        animate opacity { duration: Theme.fast; }
+        width: chip-text.preferred-width + 2 * Theme.sp-4;
+        height: Theme.target * Theme.text-scale;
+        radius: self.height / 2;
+        opacity: self.up ? 1 : 0;
+        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
 
         chip-text := Text {
             text: root.chip;
-            font-size: Theme.row;
+            font-size: Theme.t-small;
             font-weight: 600;
             color: Theme.label;
             horizontal-alignment: center;

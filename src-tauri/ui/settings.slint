@@ -1,15 +1,74 @@
-// Settings (settings/settings.html), native (lane native-ui). One column
-// of pages, each a title and grouped rows; from 560 px wide a rail names
-// the pages and lights the one in view. The title area moves the window
-// and a double click maximizes it. The state is SettingsState
-// (settings-state.slint); src/ui/settings/ drives it.
+// Settings (lane L7). One column of pages, each a title and grouped rows,
+// on thick glass; from 560 px wide a rail names the pages and lights the
+// one in view. The title area moves the window and a double click
+// maximizes it. The state is SettingsState (settings-state.slint);
+// src/ui/settings/ drives it.
 
-import { Theme, Glyph, IconButton } from "theme.slint";
+import { Theme, Motion, Glyph, IconButton, FocusRing, TipLayer } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 import { SettingsState } from "settings-state.slint";
-import { TextButton } from "settings-widgets.slint";
+import { TextButton, Button } from "settings-widgets.slint";
 import { ProvidersPage, ModelsPage } from "settings-providers.slint";
-import { VoicePage, WatchPage } from "settings-voice.slint";
+import { VoicePage } from "settings-voice.slint";
+import { WatchPage } from "settings-agents.slint";
 import { AnswersPage, TasksPage, PrivacyPage, ShortcutsPage, GeneralPage } from "settings-pages.slint";
+
+// One name in the rail.
+component RailItem inherits Rectangle {
+    in property <string> name;
+    in property <bool> current;
+    callback clicked();
+    height: 36px * Theme.text-scale;
+    border-radius: Theme.r-row;
+    background: root.current ? Theme.fill-2 : rail-touch.has-hover ? Theme.fill-1 : transparent;
+    // Under a contrast theme the selected page is marked by an edge.
+    border-width: root.current ? Theme.edge-width : 0px;
+    border-color: Theme.edge;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: tab;
+    accessible-label: root.name;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.current;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Text {
+        x: Theme.sp-3;
+        width: parent.width - 2 * Theme.sp-3;
+        height: parent.height;
+        text: root.name;
+        font-size: Theme.row;
+        font-weight: root.current ? 600 : 400;
+        color: root.current || rail-touch.has-hover ? Theme.label : Theme.label-2;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    FocusRing {
+        on: rail-fs.has-focus;
+        radius: Theme.r-row;
+    }
+    rail-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    rail-fs := FocusScope {
+        x: 0;
+        width: 0;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
 
 export component SettingsWindow inherits Window {
     background: Theme.base;
@@ -22,24 +81,57 @@ export component SettingsWindow inherits Window {
     callback maximize();
     callback close-clicked();
     callback quit-clicked();
+    // The pages near the part of the column on screen changed: their
+    // data is read the first time (ids, each followed by a space).
+    callback near-changed(string);
 
     // The page in view: the last whose top is above the column's top,
     // or the last page once the column is scrolled to its end.
     property <length> top: -flick.content-y + 24px;
-    property <bool> at-end: flick.viewport-height > flick.height && flick.content-y <= flick.height - flick.viewport-height + 4px;
+    property <bool> at-end: flick.content-height > flick.height && flick.content-y <= flick.height - flick.content-height + 4px;
     out property <string> current-page: root.at-end ? "pg-general"
         : root.top >= pg-general.y ? "pg-general"
         : root.top >= pg-shortcuts.y ? "pg-shortcuts"
         : root.top >= pg-privacy.y ? "pg-privacy"
-        : root.top >= pg-watch.y ? "pg-watch"
         : root.top >= pg-voice.y ? "pg-voice"
+        : root.top >= pg-watch.y ? "pg-watch"
         : root.top >= pg-agent.y ? "pg-agent"
         : root.top >= pg-answers.y ? "pg-answers"
         : root.top >= pg-models.y ? "pg-models"
         : "pg-providers";
 
+    // A page's name, as the rail and the narrow title show it.
+    pure function page-name(id: string) -> string {
+        return id == "pg-providers" ? "AI services"
+            : id == "pg-models" ? "Models"
+            : id == "pg-answers" ? "Answers"
+            : id == "pg-agent" ? "Tasks"
+            : id == "pg-watch" ? "Coding agents"
+            : id == "pg-voice" ? "Voice"
+            : id == "pg-privacy" ? "Privacy"
+            : id == "pg-shortcuts" ? "Shortcuts"
+            : "General";
+    }
+
+    // Whether a page is on screen or within a screen of it.
+    pure function is-near(y: length, h: length) -> bool {
+        return y < -flick.content-y + 2 * flick.height && y + h > -flick.content-y - flick.height;
+    }
+    out property <string> near: (root.is-near(pg-providers.y, pg-providers.height) ? "pg-providers " : "")
+        + (root.is-near(pg-models.y, pg-models.height) ? "pg-models " : "")
+        + (root.is-near(pg-answers.y, pg-answers.height) ? "pg-answers " : "")
+        + (root.is-near(pg-agent.y, pg-agent.height) ? "pg-agent " : "")
+        + (root.is-near(pg-watch.y, pg-watch.height) ? "pg-watch " : "")
+        + (root.is-near(pg-voice.y, pg-voice.height) ? "pg-voice " : "")
+        + (root.is-near(pg-privacy.y, pg-privacy.height) ? "pg-privacy " : "")
+        + (root.is-near(pg-shortcuts.y, pg-shortcuts.height) ? "pg-shortcuts " : "")
+        + (root.is-near(pg-general.y, pg-general.height) ? "pg-general " : "");
+    changed near => {
+        root.near-changed(root.near);
+    }
+
     function scroll-to(y: length) {
-        flick.content-y = max(min(0px, flick.height - flick.viewport-height), -y);
+        flick.content-y = max(min(0px, flick.height - flick.content-height), -y);
     }
 
     // Scrolls the column to a page by its id (settings:section).
@@ -65,187 +157,230 @@ export component SettingsWindow inherits Window {
         }
     }
 
-    // Scrolls by a step (PageUp and PageDown, Home and End from Rust).
+    // Scrolls by a step (PageUp and PageDown), or to an end (Home and End
+    // send a step longer than the column).
     public function scroll-by(dy: length) {
         root.scroll-to(-flick.content-y + dy);
     }
 
-    VerticalLayout {
-        // The title area: drag to move, double-click to maximize.
-        Rectangle {
-            height: 48px;
-            TouchArea {
-                pointer-event(e) => {
-                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
-                        root.drag();
+    // A control took the keyboard, or a list opened, at y (in the window),
+    // h tall: the column moves just far enough to show it, with room round
+    // it for its focus ring. Something taller than the view shows its top.
+    public function reveal(y: length, h: length) {
+        if (y < area.absolute-position.y + Theme.sp-5 || h > area.height - 2 * Theme.sp-5) {
+            root.scroll-by(y - area.absolute-position.y - Theme.sp-5);
+        } else if (y + h > area.absolute-position.y + area.height - Theme.sp-5) {
+            root.scroll-by(y + h - area.absolute-position.y - area.height + Theme.sp-5);
+        }
+    }
+
+    // The whole window is one sheet of thick glass: frosted, so a long
+    // read stays easy, and liquid only at its rim.
+    GlassSurface {
+        slot: 0;
+        radius: 0px;
+        thick: true;
+        on: true;
+
+        // Placed, not laid out: the window's size is its own (the rail
+        // comes and goes with the width), not what this column asks for.
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            // The title area: drag to move, double-click to maximize.
+            Rectangle {
+                height: 52px;
+                TouchArea {
+                    pointer-event(e) => {
+                        if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                            root.drag();
+                        }
+                    }
+                    double-clicked => {
+                        root.maximize();
                     }
                 }
-                double-clicked => {
-                    root.maximize();
+                // Without the rail (a narrow window) the title says which
+                // page the column is on. Placed, not laid out: the page in
+                // view comes from the column's own size.
+                if root.width < 560px: Text {
+                    x: Theme.sp-5 + settings-title.preferred-width + Theme.sp-2;
+                    y: 0;
+                    width: max(0px, parent.width - self.x - Theme.sp-3 - 32px - Theme.sp-2);
+                    height: parent.height;
+                    text: "\u{b7}\u{a0}\u{a0}" + root.page-name(root.current-page);
+                    font-size: Theme.row;
+                    color: Theme.label-2;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                HorizontalLayout {
+                    padding-left: Theme.sp-5;
+                    padding-right: Theme.sp-3;
+                    settings-title := Text {
+                        text: "Settings";
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        color: Theme.label;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            glyph: Glyph.close;
+                            tip: "Close settings";
+                            size: 32px;
+                            glyph-size: 11px;
+                            clicked => {
+                                root.close-clicked();
+                            }
+                        }
+                    }
                 }
             }
+
             HorizontalLayout {
+                vertical-stretch: 1;
+                if root.width >= 560px: VerticalLayout {
+                    width: 176px;
+                    padding-left: Theme.sp-3;
+                    padding-right: Theme.sp-1;
+                    padding-top: Theme.sp-3;
+                    spacing: Theme.sp-1;
+                    alignment: start;
+                    accessible-role: tab-list;
+                    accessible-label: "Settings pages";
+                    for id in ["pg-providers", "pg-models", "pg-answers", "pg-agent", "pg-watch", "pg-voice", "pg-privacy", "pg-shortcuts", "pg-general"]: RailItem {
+                        name: root.page-name(id);
+                        current: root.current-page == id;
+                        clicked => {
+                            root.jump(id);
+                        }
+                    }
+                }
+
+                area := Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+                    // A picker's list keeps inside this height (ComboList).
+                    init => {
+                        if (self.height > 0px) {
+                            SettingsState.view-height = self.height;
+                        }
+                    }
+                    changed height => {
+                        SettingsState.view-height = self.height;
+                    }
+                    flick := Flickable {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: col.preferred-height;
+                        col := VerticalLayout {
+                            width: min(flick.width, 760px);
+                            x: (flick.width - self.width) / 2;
+                            y: 0;
+                            padding-left: Theme.sp-4;
+                            padding-right: Theme.sp-5;
+                            padding-bottom: Theme.sp-6;
+                            spacing: Theme.sp-5;
+                            pg-providers := ProvidersPage { }
+                            pg-models := ModelsPage { }
+                            pg-answers := AnswersPage { }
+                            pg-agent := TasksPage { }
+                            pg-watch := WatchPage { }
+                            pg-voice := VoicePage { }
+                            pg-privacy := PrivacyPage { }
+                            pg-shortcuts := ShortcutsPage { }
+                            pg-general := GeneralPage { }
+                        }
+                    }
+                    // Where the column is: a thin bar at the right edge.
+                    if flick.content-height > flick.height: Rectangle {
+                        x: parent.width - 8px;
+                        y: (parent.height - self.height) * (-flick.content-y / max(1px, flick.content-height - flick.height));
+                        width: 4px;
+                        height: max(32px, parent.height * flick.height / flick.content-height);
+                        border-radius: 2px;
+                        background: Theme.fill-3;
+                    }
+                }
+            }
+
+            // The footer: the version, a restart when one waits, and Quit.
+            // While agents work, Quit asks first.
+            // The question may wrap: the footer grows with it and keeps
+            // 12 px over and under the words.
+            HorizontalLayout {
+                min-height: 52px;
                 padding-left: Theme.sp-5;
-                padding-right: Theme.sp-3;
-                Text {
-                    text: "Settings";
-                    font-size: Theme.title;
-                    font-weight: 600;
+                padding-right: Theme.sp-4;
+                padding-top: SettingsState.quit-ask != "" ? Theme.sp-3 : 0px;
+                padding-bottom: SettingsState.quit-ask != "" ? Theme.sp-3 : 0px;
+                spacing: SettingsState.quit-ask != "" ? Theme.sp-3 : Theme.sp-2;
+                if SettingsState.quit-ask == "": Text {
+                    text: "Aevaleron " + SettingsState.version;
+                    font-size: Theme.meta;
+                    color: Theme.label-3;
+                    vertical-alignment: center;
+                }
+                if SettingsState.quit-ask == "" && SettingsState.update-btn-shown: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "Restart to update";
+                        clicked => {
+                            SettingsState.act("update-restart", "");
+                        }
+                    }
+                }
+                if SettingsState.quit-ask == "": Rectangle {
+                    horizontal-stretch: 1;
+                }
+                if SettingsState.quit-ask == "": VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "Quit";
+                        clicked => {
+                            root.quit-clicked();
+                        }
+                    }
+                }
+                if SettingsState.quit-ask != "": Text {
+                    text: SettingsState.quit-ask;
+                    font-size: Theme.row;
                     color: Theme.label;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                    wrap: word-wrap;
                 }
-                VerticalLayout {
+                if SettingsState.quit-ask != "": VerticalLayout {
                     alignment: center;
-                    IconButton {
-                        glyph: Glyph.close;
-                        tip: "Close settings";
-                        size: 28px;
-                        glyph-size: 11px;
+                    Button {
+                        text: "Keep running";
                         clicked => {
-                            root.close-clicked();
+                            SettingsState.act("quit-answer", "no");
                         }
                     }
                 }
-            }
-        }
-
-        HorizontalLayout {
-            vertical-stretch: 1;
-            if root.width >= 560px: VerticalLayout {
-                width: 176px;
-                padding-left: Theme.sp-3;
-                padding-right: Theme.sp-1;
-                padding-top: Theme.sp-3;
-                spacing: 2px;
-                alignment: start;
-                for p in [
-                    { id: "pg-providers", name: "Providers" },
-                    { id: "pg-models", name: "Models" },
-                    { id: "pg-answers", name: "Answers" },
-                    { id: "pg-agent", name: "Tasks" },
-                    { id: "pg-voice", name: "Voice" },
-                    { id: "pg-watch", name: "Agents" },
-                    { id: "pg-privacy", name: "Privacy" },
-                    { id: "pg-shortcuts", name: "Shortcuts" },
-                    { id: "pg-general", name: "General" },
-                ]: Rectangle {
-                    height: 36px * Theme.text-scale;
-                    border-radius: Theme.r-row;
-                    background: root.current-page == p.id ? Theme.fill-2 : rail-touch.has-hover ? Theme.fill-1 : transparent;
-                    Rectangle {
-                        x: 0;
-                        width: 2px;
-                        height: parent.height - 16px;
-                        border-radius: 1px;
-                        background: root.current-page == p.id ? Theme.accent : transparent;
-                    }
-                    Text {
-                        x: Theme.sp-3;
-                        width: parent.width - Theme.sp-4;
-                        height: parent.height;
-                        text: p.name;
-                        font-size: Theme.row;
-                        font-weight: root.current-page == p.id ? 600 : 400;
-                        color: root.current-page == p.id ? Theme.label : Theme.label-2;
-                        vertical-alignment: center;
-                    }
-                    rail-touch := TouchArea {
-                        mouse-cursor: pointer;
+                if SettingsState.quit-ask != "": VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Quit anyway";
+                        danger: true;
                         clicked => {
-                            root.jump(p.id);
+                            SettingsState.act("quit-answer", "yes");
                         }
-                    }
-                }
-            }
-
-            Rectangle {
-                horizontal-stretch: 1;
-                clip: true;
-                flick := Flickable {
-                    x: 0;
-                    y: 0;
-                    width: parent.width;
-                    height: parent.height;
-                    content-width: self.width;
-                    content-height: col.preferred-height;
-                    col := VerticalLayout {
-                        width: min(flick.width, 760px);
-                        x: (flick.width - self.width) / 2;
-                        y: 0;
-                        padding-left: Theme.sp-5;
-                        padding-right: Theme.sp-5;
-                        padding-bottom: Theme.sp-6;
-                        spacing: Theme.sp-4;
-                        pg-providers := ProvidersPage { }
-                        pg-models := ModelsPage { }
-                        pg-answers := AnswersPage { }
-                        pg-agent := TasksPage { }
-                        pg-voice := VoicePage { }
-                        pg-watch := WatchPage { }
-                        pg-privacy := PrivacyPage { }
-                        pg-shortcuts := ShortcutsPage { }
-                        pg-general := GeneralPage { }
-                    }
-                }
-                // Where the column is: a thin bar at the right edge.
-                if flick.viewport-height > flick.height: Rectangle {
-                    x: parent.width - 6px;
-                    y: (parent.height - self.height) * (-flick.content-y / max(1px, flick.viewport-height - flick.height));
-                    width: 3px;
-                    height: max(32px, parent.height * flick.height / flick.viewport-height);
-                    border-radius: 1.5px;
-                    background: Theme.fill-3;
-                }
-                // More below: the column fades into the footer over a
-                // hairline, instead of being cut mid-row.
-                if -flick.viewport-y < flick.viewport-height - flick.height - 1px: Rectangle {
-                    y: parent.height - self.height;
-                    width: parent.width;
-                    height: 24px;
-                    background: @linear-gradient(180deg, #FFF6F100 0%, Theme.base 100%);
-                    Rectangle {
-                        y: parent.height - 1px;
-                        height: 1px;
-                        background: Theme.hairline;
-                    }
-                }
-            }
-        }
-
-        // The footer: the version, a restart when one waits, and Quit.
-        HorizontalLayout {
-            height: 40px;
-            padding-left: Theme.sp-5;
-            padding-right: Theme.sp-3;
-            spacing: Theme.sp-2;
-            Text {
-                text: "Aevaleron " + SettingsState.version;
-                font-size: Theme.caption;
-                color: Theme.label-3;
-                vertical-alignment: center;
-            }
-            if SettingsState.update-btn-shown: VerticalLayout {
-                alignment: center;
-                TextButton {
-                    text: "Restart to update";
-                    clicked => {
-                        SettingsState.act("update-restart", "");
-                    }
-                }
-            }
-            Rectangle {
-                horizontal-stretch: 1;
-            }
-            VerticalLayout {
-                alignment: center;
-                TextButton {
-                    text: "Quit";
-                    clicked => {
-                        root.quit-clicked();
                     }
                 }
             }
         }
     }
+
+    TipLayer { }
 }

@@ -1,27 +1,38 @@
 // An answer window (renderer/output.html, output.js, trail.js): a title bar
-// it is held by, and the transcript, drawn from one flat list of rows that
-// Rust builds (src/ui/output.rs). The window is opaque: it is the sheet, and
-// its height follows `content-height` until the person sizes it.
+// it is held by, the transcript, drawn from one flat list of rows that Rust
+// builds (src/ui/output.rs), and a one-line field at the foot for the next
+// question. The whole client is one plate of thick glass: nothing opaque
+// lies under the words, and a block inside (code, a card, a bubble) is a
+// thin wash of ink or paper. The window's height follows "content-height"
+// until the person sizes it.
 
-import { Theme, Glyph, IconButton, MenuRow } from "theme.slint";
+import { Theme, Motion, Glyph, Tip, IconButton, MenuRow, FocusRing, TipLayer } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 
-// One button in a row. `id` says what it does; Rust reads it back.
+// One button in a row. "id" says what it does; Rust reads it back.
 export struct OutButton {
     id: string,
     text: string,
     glyph: string,
+    // Names a button that is only a glyph.
+    tip: string,
     prominent: bool,
     enabled: bool,
     checked: bool,
     focused: bool,
+    // Not pressable for a moment yet: a fill runs across it meanwhile.
+    hold: bool,
 }
 
-// One drawn row of the transcript. `kind` picks the element; the other
+// One drawn row of the transcript. "kind" picks the element; the other
 // fields mean what that kind needs (output.rs documents each).
 export struct OutRow {
     key: string,
     kind: string,
     text: string,
+    // The words with their bold, italic, code and links, for the kinds
+    // that are prose.
+    rich: styled-text,
     sub: string,
     extra: string,
     note: string,
@@ -34,8 +45,14 @@ export struct OutRow {
     accent: bool,
     gap: length,
     lines: [string],
+    // A table: every cell, row after row, "cols" to a row; each column's
+    // share of the width and the least it needs.
     cells: [string],
     aligns: [string],
+    cols: int,
+    weights: [float],
+    widths: [length],
+    wide: length,
     buttons: [OutButton],
     picture: image,
 }
@@ -47,34 +64,100 @@ export struct OutMenuRow {
     checked: bool,
 }
 
-// Selectable, never editable: the answer's words.
+// How much taller a line is than the font makes it: Segoe UI's own line is
+// 1.33 of its size, and 1.5 reads better over a paragraph.
+global Read {
+    out property <float> leading: 1.13;
+}
+
+// Selectable, never editable: words with no styles in them (code, a typed
+// value, a note).
 component Words inherits TextInput {
     read-only: true;
     single-line: false;
     wrap: word-wrap;
     font-size: Theme.body-size;
     color: Theme.label;
+    line-height-factor: Read.leading;
     selection-background-color: Theme.selection;
     selection-foreground-color: Theme.label;
 }
 
-// The one button shape in a sheet: a 32 px capsule, 13 px semibold.
+// The answer's prose: bold, italic, code and links inside the line, and a
+// selection that runs across them. A link opens through Rust.
+component Prose inherits StyledText {
+    in property <length> size: Theme.body-size;
+    in property <string> family: Theme.font;
+    in property <color> ink: Theme.label;
+    default-font-size: root.size;
+    default-font-family: root.family;
+    default-color: root.ink;
+    link-color: Theme.accent-text;
+    selectable: true;
+    selection-background-color: Theme.selection;
+    selection-foreground-color: Theme.label;
+}
+
+// The one button shape in a sheet: a 32 px capsule, 14 px semibold. One
+// that is only a glyph is a circle, and says its name after a rest on it.
 component RowButton inherits Rectangle {
     in property <OutButton> b;
     // Where it is in the window, for a menu that opens under it.
     callback activated(length, length, length);
     property <bool> icon-only: root.b.text == "";
+    property <bool> tip-up: false;
+    // The hold fill starts empty and runs to the far edge.
+    property <bool> filling: false;
 
-    height: 32px * Theme.text-scale;
+    height: Theme.target * Theme.text-scale;
     width: root.icon-only ? self.height : inner.preferred-width;
     border-radius: self.height / 2;
-    border-width: root.b.focused ? 2px : 0px;
-    border-color: Theme.focus-ring;
     background: !root.b.enabled ? Theme.fill-1
-        : root.b.prominent ? (touch.pressed ? Theme.signal : Theme.accent)
-        : touch.pressed ? Theme.fill-3
+        : root.b.prominent ? (touch.pressed ? Theme.signal : touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : touch.pressed ? Theme.fill-4
         : touch.has-hover || root.b.checked ? Theme.fill-3 : Theme.fill-2;
-    animate background { duration: Theme.fast; }
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+    // Under a contrast theme a wash is not a shape: an edge then.
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
+
+    accessible-role: button;
+    accessible-label: root.icon-only ? root.b.tip : root.b.text;
+    accessible-enabled: root.b.enabled;
+    accessible-action-default => {
+        if (root.b.enabled) {
+            root.activated(root.absolute-position.x, root.absolute-position.y, root.absolute-position.y + root.height);
+        }
+    }
+
+    // "Not yet": the fill crosses the button in the time it stays held.
+    if root.b.hold: Rectangle {
+        x: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        clip: true;
+        Rectangle {
+            x: 0;
+            width: root.filling ? parent.width : 0px;
+            height: parent.height;
+            background: root.b.prominent ? Theme.accent-wash : Theme.fill-3;
+            // Reduced motion: the fill is there at once, with no sweep.
+            animate width { duration: Theme.reduced-motion ? 0ms : 700ms; easing: linear; }
+        }
+        Timer {
+            interval: 16ms;
+            running: !root.filling;
+            triggered => {
+                root.filling = true;
+            }
+        }
+    }
+
+    FocusRing {
+        on: root.b.focused && root.b.enabled;
+        radius: root.border-radius;
+    }
 
     inner := HorizontalLayout {
         padding-left: root.icon-only ? 0px : Theme.sp-4;
@@ -85,16 +168,29 @@ component RowButton inherits Rectangle {
             text: root.b.glyph;
             font-family: Theme.icons;
             font-size: 12px * Theme.text-scale;
-            color: !root.b.enabled ? Theme.label-3 : root.b.prominent ? Theme.on-accent : Theme.label;
+            color: root.b.hold ? Theme.label : !root.b.enabled ? Theme.label-3 : root.b.prominent ? Theme.on-accent : Theme.label;
             horizontal-alignment: center;
             vertical-alignment: center;
+            accessible-role: none;
         }
         if root.b.text != "": Text {
             text: root.b.text;
             font-size: Theme.caption;
             font-weight: 600;
-            color: !root.b.enabled ? Theme.label-3 : root.b.prominent ? Theme.on-accent : Theme.label;
+            // Held for a moment, not refused: the words stay at full ink
+            // and only the fill says "not yet".
+            color: root.b.hold ? Theme.label : !root.b.enabled ? Theme.label-3 : root.b.prominent ? Theme.on-accent : Theme.label;
             vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    Timer {
+        interval: Theme.tip-delay;
+        running: root.b.tip != "" && touch.has-hover && !root.tip-up;
+        triggered => {
+            root.tip-up = true;
+            Tip.show(root.b.tip, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
         }
     }
 
@@ -102,14 +198,26 @@ component RowButton inherits Rectangle {
         enabled: root.b.enabled;
         mouse-cursor: pointer;
         clicked => {
+            if (root.tip-up) {
+                root.tip-up = false;
+                Tip.hide();
+            }
             root.activated(root.absolute-position.x, root.absolute-position.y, root.absolute-position.y + root.height);
+        }
+        changed has-hover => {
+            if (!self.has-hover && root.tip-up) {
+                root.tip-up = false;
+                Tip.hide();
+            }
         }
     }
 }
 
-// Three dots that breathe while something is still coming; still under
-// reduced motion.
+// Three dots that breathe with the window's beat while something is still
+// coming; still under reduced motion. The beat is a flag a timer turns over,
+// so the page is drawn again only while the dots change.
 component Dots inherits Rectangle {
+    in property <bool> beat;
     width: 26px * Theme.text-scale;
     height: 20px * Theme.text-scale;
     for i in 3: Rectangle {
@@ -119,22 +227,141 @@ component Dots inherits Rectangle {
         height: self.width;
         border-radius: self.width / 2;
         background: Theme.accent;
-        opacity: Theme.reduced-motion ? 1 - i * 0.3 : 0.35 + 0.65 * abs(sin((animation-tick() / 1ms) * 0.3deg - i * 40deg));
+        opacity: Theme.reduced-motion ? 1 - i * 0.3 : (root.beat ? 1 - i * 0.3 : 0.4 + i * 0.3);
+        animate opacity { duration: 640ms; easing: ease-in-out; }
     }
 }
 
-// A row of buttons, as the row's key and each button's id.
-component Buttons inherits Rectangle {
+// A row of buttons, as the row's key and each button's id. They wrap onto
+// the next line when the window is narrow.
+component Buttons inherits FlexboxLayout {
     in property <[OutButton]> list;
     in property <string> key;
     callback button(string, string, length, length, length);
 
-    HorizontalLayout {
-        spacing: Theme.sp-2;
-        for b in root.list: RowButton {
-            b: b;
-            activated(x, top, bottom) => {
-                root.button(root.key, b.id, x, top, bottom);
+    spacing: Theme.sp-2;
+    for b in root.list: RowButton {
+        b: b;
+        activated(x, top, bottom) => {
+            root.button(root.key, b.id, x, top, bottom);
+        }
+    }
+}
+
+// Content wider than its place (code, a wide table) scrolls sideways: by
+// the thumb under it, or the wheel with Shift held. The wheel alone still
+// scrolls the page.
+component Sideways inherits Rectangle {
+    in property <length> content-w;
+    in property <length> content-h;
+    // The tone of what it sits on: the cut edge fades into it.
+    in property <color> edge: Theme.raised.mix(Theme.plate, 0.5);
+    // Room under it that is still the block's own (the padding of the plate
+    // it sits in): the thumb's hit area reaches into it.
+    in property <length> below: 0px;
+    // Left and Right from the keyboard: Rust names the block (aimed), says
+    // how far (by) and turns "poke" over once per key.
+    in property <bool> aimed: false;
+    in property <int> poke: 0;
+    in property <length> by: 0px;
+    // Tells Rust there is more than fits, so Tab and the arrows can reach it.
+    callback is-wide(bool);
+    // Tab is on the block itself.
+    in property <bool> ring: false;
+    property <length> over: max(0px, root.content-w - root.width);
+    property <bool> wide: root.over > 1px;
+    // The thumb's lane under the content. With what is below it the thumb
+    // has a full 32 px to be caught in, and none of it lies on the words.
+    property <length> lane: root.wide ? max(12px, Theme.target - root.below) : 0px;
+
+    height: root.content-h + root.lane;
+
+    init => {
+        if (root.wide) {
+            root.is-wide(true);
+        }
+    }
+    changed wide => {
+        root.is-wide(root.wide);
+    }
+    changed poke => {
+        if (root.aimed && root.wide) {
+            side.content-x = max(-root.over, min(0px, side.content-x - root.by));
+        }
+    }
+    changed over => {
+        // The window grew: nothing stays scrolled past the new end.
+        side.content-x = max(-root.over, min(0px, side.content-x));
+    }
+
+    FocusRing {
+        on: root.ring;
+        radius: Theme.r-row;
+    }
+
+    side := Flickable {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: root.content-h;
+        interactive: false;
+        content-width: max(self.width, root.content-w);
+        content-height: self.height;
+        @children
+    }
+
+    side-touch := TouchArea {
+        height: root.content-h;
+        enabled: root.wide;
+        scroll-event(e) => {
+            if (e.modifiers.shift) {
+                side.content-x = max(-root.over, min(0px, side.content-x + e.delta-y + e.delta-x));
+                return accept;
+            }
+            return reject;
+        }
+        // Presses belong to the words under it.
+        pointer-event(e) => { }
+    }
+
+    // More to the right: the last 16 px fade out instead of ending in a
+    // hard cut.
+    if root.wide && side.content-x > 1px - root.over: Rectangle {
+        x: root.width - self.width;
+        y: 0;
+        width: 16px;
+        height: root.content-h;
+        background: @linear-gradient(90deg, root.edge.transparentize(1) 0%, root.edge 100%);
+    }
+
+    // Scrolled: what left on the other side fades the same way.
+    if root.wide && side.content-x < -1px: Rectangle {
+        x: 0;
+        y: 0;
+        width: 16px;
+        height: root.content-h;
+        background: @linear-gradient(90deg, root.edge 0%, root.edge.transparentize(1) 100%);
+    }
+
+    // The thumb shows while the pointer is on the block or on the thumb.
+    if root.wide: Rectangle {
+        property <length> run: root.width - self.width;
+        y: root.content-h + (root.lane + root.below - self.height) / 2;
+        height: bar-touch.has-hover || bar-touch.pressed ? 6px : 4px;
+        width: max(32px, root.width * (root.width / max(1px, root.content-w)));
+        x: (-side.content-x) / root.over * self.run;
+        border-radius: self.height / 2;
+        background: bar-touch.pressed ? Theme.label-3 : Theme.fill-4;
+        opacity: side-touch.has-hover || bar-touch.has-hover || bar-touch.pressed || root.aimed ? 1 : 0;
+        animate opacity { duration: Theme.reveal; easing: Motion.ease-out; }
+        bar-touch := TouchArea {
+            // The whole lane and the room below it: 32 px to catch.
+            y: root.content-h - parent.y;
+            height: root.lane + root.below;
+            moved => {
+                if (self.pressed) {
+                    side.content-x = max(-root.over, min(0px, side.content-x - (self.mouse-x - self.pressed-x) * (root.over / max(1px, parent.run))));
+                }
             }
         }
     }
@@ -142,31 +369,60 @@ component Buttons inherits Rectangle {
 
 component RowView inherits Rectangle {
     in property <OutRow> it;
+    in property <bool> beat;
+    in property <string> prose-font;
     callback button(string, string, length, length, length);
-    callback context(string);
+    callback context(string, length, length);
+    callback link(string);
+    // The row a finished answer is shown from: it says where its first line
+    // is in the column.
+    in property <bool> anchored: false;
+    callback placed(length);
+    // Its wide block (code, a table) takes Left and Right.
+    in property <bool> side-on: false;
+    in property <int> side-poke: 0;
+    in property <length> side-by: 0px;
+    callback side-wide(bool);
+
+    property <length> first-line: self.y + root.it.gap * Theme.text-scale;
+    init => {
+        if (root.anchored) {
+            root.placed(root.first-line);
+        }
+    }
+    changed first-line => {
+        if (root.anchored) {
+            root.placed(root.first-line);
+        }
+    }
+    changed anchored => {
+        if (root.anchored) {
+            root.placed(root.first-line);
+        }
+    }
 
     property <length> indent: root.it.level * 22px * Theme.text-scale;
-    property <bool> head: root.it.state == "head";
     property <color> mark-color: root.it.state == "failed" ? Theme.danger
         : root.it.state == "done" ? Theme.accent-text
         : root.it.state == "running" || root.it.state == "paused" ? Theme.accent
         : Theme.label-3;
 
     // A right press anywhere the words do not take it: the row's menu.
-    TouchArea {
+    back := TouchArea {
         pointer-event(e) => {
             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
-                root.context(root.it.key);
+                root.context(root.it.key, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
     }
 
     VerticalLayout {
-        padding-top: root.it.gap;
+        padding-top: root.it.gap * Theme.text-scale;
 
-        // A question after the first (the first is the title).
+        // A question: a bubble at the right, as the person's own words.
         if root.it.kind == "user": HorizontalLayout {
-            alignment: start;
+            alignment: end;
+            padding-left: Theme.sp-6;
             Rectangle {
                 background: Theme.fill-2;
                 border-radius: Theme.r-card;
@@ -175,30 +431,34 @@ component RowView inherits Rectangle {
                     padding-right: Theme.sp-4;
                     padding-top: Theme.sp-2;
                     padding-bottom: Theme.sp-2;
-                    Text {
+                    Words {
                         text: root.it.text;
-                        wrap: word-wrap;
                         font-size: Theme.row;
-                        color: Theme.label-2;
+                        color: Theme.label;
                     }
                 }
             }
         }
 
-        if root.it.kind == "h": Words {
-            text: root.it.text;
-            font-size: root.it.level >= 3 ? Theme.body-size : Theme.title;
-            font-weight: 600;
+        if root.it.kind == "h": Prose {
+            text: root.it.rich;
+            family: root.prose-font;
+            size: root.it.level <= 1 ? Theme.t-display : root.it.level == 2 ? Theme.title : Theme.body-size;
+            link-clicked(url) => {
+                root.link(url);
+            }
         }
 
         if root.it.kind == "p": HorizontalLayout {
             padding-left: root.indent;
-            Words {
-                text: root.it.text;
-                font-weight: root.it.strong ? 600 : 400;
-                font-family: root.it.mono ? Theme.mono : Theme.font;
-                font-size: root.it.mono ? Theme.code : Theme.body-size;
-                color: root.it.accent ? Theme.label-2 : Theme.label;
+            Prose {
+                text: root.it.rich;
+                family: root.it.mono ? Theme.mono : root.prose-font;
+                size: root.it.mono ? Theme.code : Theme.body-size;
+                ink: root.it.accent ? Theme.label-2 : Theme.label;
+                link-clicked(url) => {
+                    root.link(url);
+                }
             }
         }
 
@@ -213,12 +473,14 @@ component RowView inherits Rectangle {
                 horizontal-alignment: right;
                 vertical-alignment: top;
             }
-            Words {
+            Prose {
                 horizontal-stretch: 1;
-                text: root.it.text;
-                font-weight: root.it.strong ? 600 : 400;
-                font-family: root.it.mono ? Theme.mono : Theme.font;
-                font-size: root.it.mono ? Theme.code : Theme.body-size;
+                text: root.it.rich;
+                family: root.it.mono ? Theme.mono : root.prose-font;
+                size: root.it.mono ? Theme.code : Theme.body-size;
+                link-clicked(url) => {
+                    root.link(url);
+                }
             }
         }
 
@@ -228,35 +490,57 @@ component RowView inherits Rectangle {
             Rectangle {
                 width: 3px;
                 border-radius: 1.5px;
-                background: Theme.fill-3;
+                background: Theme.fill-4;
             }
-            Words {
+            Prose {
                 horizontal-stretch: 1;
-                text: root.it.text;
-                color: Theme.label-2;
+                text: root.it.rich;
+                family: root.prose-font;
+                ink: Theme.label-2;
+                link-clicked(url) => {
+                    root.link(url);
+                }
             }
         }
 
-        if root.it.kind == "hr": Rectangle {
-            height: 1px;
-            background: Theme.hairline;
+        // A rule is a pause, drawn as a short soft line.
+        if root.it.kind == "hr": HorizontalLayout {
+            alignment: center;
+            padding-top: Theme.sp-1;
+            padding-bottom: Theme.sp-1;
+            Rectangle {
+                width: 48px;
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.fill-4;
+            }
         }
 
-        // A fenced block: Cascadia Mono on a plate, its language and Copy.
+        // A fenced block: Cascadia Mono on a wash, its language and Copy.
+        // Long lines keep their shape and scroll sideways.
         if root.it.kind == "code": HorizontalLayout {
             padding-left: root.indent;
-            Rectangle {
-                background: Theme.plate;
+            code-plate := Rectangle {
+                // The plate tone under a fill-2 wash, opaque: the fade at a
+                // wide line's cut has to end in exactly what is beside it,
+                // and the glass under a see-through wash is never one tone.
+                property <color> tone: Theme.plate.mix(Theme.fill-2.with-alpha(1), 1 - Theme.fill-2.alpha / 255);
+                background: self.tone;
                 border-radius: Theme.r-plate;
                 VerticalLayout {
-                    padding: Theme.sp-3;
+                    padding-left: Theme.sp-3;
+                    padding-right: Theme.sp-3;
+                    padding-top: Theme.sp-2;
+                    padding-bottom: Theme.sp-3;
                     spacing: Theme.sp-1;
                     HorizontalLayout {
                         spacing: Theme.sp-2;
                         Text {
                             text: root.it.sub;
                             font-size: Theme.meta;
-                            color: Theme.label-3;
+                            // On the plate's wash, so ink: slate only
+                            // reads on bare glass.
+                            color: Theme.label;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
@@ -268,43 +552,78 @@ component RowView inherits Rectangle {
                             }
                         }
                     }
-                    Words {
-                        text: root.it.text;
-                        font-family: Theme.mono;
-                        font-size: Theme.code;
+                    Sideways {
+                        edge: code-plate.tone;
+                        // The plate's own padding under it.
+                        below: Theme.sp-3;
+                        aimed: root.side-on;
+                        poke: root.side-poke;
+                        by: root.side-by;
+                        is-wide(w) => {
+                            root.side-wide(w);
+                        }
+                        content-w: code-words.preferred-width;
+                        content-h: code-words.preferred-height;
+                        code-words := Words {
+                            x: 0;
+                            y: 0;
+                            width: max(parent.width, self.preferred-width);
+                            height: self.preferred-height;
+                            wrap: no-wrap;
+                            text: root.it.text;
+                            font-family: Theme.mono;
+                            font-size: Theme.code;
+                        }
                     }
                 }
             }
         }
 
-        // One table row; every row has the same columns at the same width.
+        // A table, whole: columns share the width by what they hold, and a
+        // table wider than the window scrolls sideways.
         if root.it.kind == "table": HorizontalLayout {
             padding-left: root.indent;
-            spacing: Theme.sp-3;
-            for c[i] in root.it.cells: Text {
-                text: c;
-                wrap: word-wrap;
-                min-width: 1px;
-                preferred-width: 1px;
-                horizontal-stretch: 1;
-                font-size: Theme.row;
-                font-weight: root.head ? 600 : 400;
-                color: root.head ? Theme.label : Theme.label-2;
-                horizontal-alignment: root.it.aligns[i] == "right" ? TextHorizontalAlignment.right
-                    : root.it.aligns[i] == "center" ? TextHorizontalAlignment.center
-                    : TextHorizontalAlignment.left;
+            Sideways {
+                content-w: root.it.wide * Theme.text-scale;
+                content-h: grid.preferred-height;
+                aimed: root.side-on;
+                poke: root.side-poke;
+                by: root.side-by;
+                is-wide(w) => {
+                    root.side-wide(w);
+                }
+                // A wide table is a Tab stop of its own: it has no button
+                // for the ring to sit on.
+                ring: root.side-on;
+                grid := VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: max(parent.width, root.it.wide * Theme.text-scale);
+                    height: self.preferred-height;
+                    spacing: Theme.sp-2;
+                    for r in max(1, root.it.cells.length / max(1, root.it.cols)): HorizontalLayout {
+                        spacing: Theme.sp-4;
+                        for c in root.it.cols: Text {
+                            text: root.it.cells[r * root.it.cols + c];
+                            wrap: word-wrap;
+                            min-width: root.it.widths[c] * Theme.text-scale;
+                            preferred-width: self.min-width;
+                            horizontal-stretch: root.it.weights[c];
+                            font-size: Theme.row;
+                            font-weight: r == 0 ? 600 : 400;
+                            color: r == 0 ? Theme.label : Theme.label-2;
+                            horizontal-alignment: root.it.aligns[c] == "right" ? TextHorizontalAlignment.right
+                                : root.it.aligns[c] == "center" ? TextHorizontalAlignment.center
+                                : TextHorizontalAlignment.left;
+                        }
+                    }
+                }
             }
         }
 
-        if root.it.kind == "table" && root.head: Rectangle {
-            height: 1px;
-            background: Theme.hairline;
-        }
-
-        // A link of the block above, as a chip that opens it.
+        // A link of a table cell, as a chip that opens it.
         if root.it.kind == "link": HorizontalLayout {
             padding-left: root.indent;
-            alignment: start;
             Buttons {
                 list: root.it.buttons;
                 key: root.it.key;
@@ -318,7 +637,9 @@ component RowView inherits Rectangle {
             padding-left: root.indent;
             spacing: Theme.sp-2;
             alignment: start;
-            Dots { }
+            Dots {
+                beat: root.beat;
+            }
             Text {
                 text: root.it.text;
                 font-size: Theme.row;
@@ -327,61 +648,88 @@ component RowView inherits Rectangle {
             }
         }
 
+        // The tail of an answer still being written: one soft dot, and
+        // after a silence the line that says who is being waited for.
+        if root.it.kind == "pulse": HorizontalLayout {
+            spacing: Theme.sp-2;
+            alignment: start;
+            height: 20px * Theme.text-scale;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px * Theme.text-scale;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: Theme.accent;
+                    opacity: Theme.reduced-motion ? 0.7 : (root.beat ? 0.85 : 0.25);
+                    animate opacity { duration: 640ms; easing: ease-in-out; }
+                }
+            }
+            // The dot alone says nothing to a newcomer, so words sit beside
+            // it: "Writing", and after a silence who is being waited for.
+            if root.it.text != "": Text {
+                text: root.it.text;
+                font-size: Theme.row;
+                color: Theme.label-2;
+                vertical-alignment: center;
+            }
+        }
+
         // Under an answer or a run: its buttons, then the quiet usage line.
-        // The usage line sits under the buttons, so a narrow window never
-        // squeezes it to an ellipsis.
         if root.it.kind == "meta": VerticalLayout {
             padding-left: root.indent;
             spacing: Theme.sp-2;
-            HorizontalLayout {
-                alignment: start;
-                Buttons {
-                    list: root.it.buttons;
-                    key: root.it.key;
-                    button(k, id, x, t, b) => {
-                        root.button(k, id, x, t, b);
-                    }
+            if root.it.buttons.length > 0: Buttons {
+                list: root.it.buttons;
+                key: root.it.key;
+                button(k, id, x, t, b) => {
+                    root.button(k, id, x, t, b);
                 }
             }
             if root.it.sub != "": Text {
                 text: root.it.sub;
                 font-size: Theme.meta;
                 color: Theme.label-3;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
 
         // An error (or a busy note, or Start over's row) with its fixes.
+        // While a retry is on its way the row says so and has no buttons.
         if root.it.kind == "error" || root.it.kind == "note": Rectangle {
             background: Theme.fill-1;
             border-radius: Theme.r-card;
             VerticalLayout {
-                padding: Theme.sp-3;
-                spacing: Theme.sp-2;
+                padding: Theme.sp-4;
+                spacing: Theme.sp-3;
                 HorizontalLayout {
                     spacing: Theme.sp-2;
-                    if root.it.marker != "": Text {
+                    if root.it.state == "retrying": Dots {
+                        beat: root.beat;
+                    }
+                    if root.it.marker != "" && root.it.state != "retrying": Text {
+                        // An icon glyph: the words beside it say it.
+                        accessible-role: none;
                         text: root.it.marker;
                         width: 18px * Theme.text-scale;
+                        height: 20px * Theme.text-scale;
                         font-family: Theme.icons;
                         font-size: 14px * Theme.text-scale;
                         color: root.it.state == "error" ? Theme.danger : Theme.label-2;
-                        vertical-alignment: top;
+                        vertical-alignment: center;
                     }
                     Words {
                         horizontal-stretch: 1;
                         text: root.it.text;
                         font-size: Theme.row;
+                        color: Theme.label;
                     }
                 }
-                if root.it.buttons.length > 0: HorizontalLayout {
-                    alignment: start;
-                    Buttons {
-                        list: root.it.buttons;
-                        key: root.it.key;
-                        button(k, id, x, t, b) => {
-                            root.button(k, id, x, t, b);
-                        }
+                if root.it.buttons.length > 0: Buttons {
+                    list: root.it.buttons;
+                    key: root.it.key;
+                    button(k, id, x, t, b) => {
+                        root.button(k, id, x, t, b);
                     }
                 }
             }
@@ -392,42 +740,42 @@ component RowView inherits Rectangle {
             font-size: Theme.row;
             color: Theme.label-3;
             horizontal-alignment: center;
+            wrap: word-wrap;
         }
 
         // What was sent with a question.
         if root.it.kind == "sent": Rectangle {
-            background: Theme.plate;
+            background: Theme.fill-1;
             border-radius: Theme.r-plate;
             VerticalLayout {
                 padding: Theme.sp-3;
                 spacing: Theme.sp-1;
+                // The plate is a wash, so every line on it is ink; size and
+                // weight tell the lines apart.
                 Text {
                     text: root.it.text;
                     wrap: word-wrap;
                     font-size: Theme.caption;
                     font-weight: 600;
-                    color: Theme.label-2;
+                    color: Theme.label;
                 }
                 for l in root.it.lines: Text {
                     text: "\u{2022} " + l;
                     wrap: word-wrap;
                     font-size: Theme.caption;
-                    color: Theme.label-2;
+                    color: Theme.label;
                 }
                 if root.it.note != "": Text {
                     text: root.it.note;
                     wrap: word-wrap;
                     font-size: Theme.meta;
-                    color: Theme.label-3;
+                    color: Theme.label;
                 }
-                if root.it.buttons.length > 0: HorizontalLayout {
-                    alignment: start;
-                    Buttons {
-                        list: root.it.buttons;
-                        key: root.it.key;
-                        button(k, id, x, t, b) => {
-                            root.button(k, id, x, t, b);
-                        }
+                if root.it.buttons.length > 0: Buttons {
+                    list: root.it.buttons;
+                    key: root.it.key;
+                    button(k, id, x, t, b) => {
+                        root.button(k, id, x, t, b);
                     }
                 }
                 if root.it.picture.width > 0: Image {
@@ -463,6 +811,15 @@ component RowView inherits Rectangle {
             padding-left: root.indent;
             spacing: Theme.sp-2;
             Text {
+                // A reader hears the step's state, not the name of the dot.
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.it.state == "done" ? "Done"
+                    : root.it.state == "failed" ? "Failed"
+                    : root.it.state == "running" ? "In progress"
+                    : root.it.state == "paused" ? "Paused"
+                    : root.it.state == "skipped" ? "Skipped"
+                    : root.it.state == "pending" ? "To do"
+                    : "Step";
                 text: root.it.marker;
                 width: 18px * Theme.text-scale;
                 font-size: root.it.strong ? Theme.row : Theme.caption;
@@ -495,13 +852,14 @@ component RowView inherits Rectangle {
         }
 
         // The confirm card, and the consent sheet: what it asks, the exact
-        // text it would type, why it asks, and the answers.
+        // text it would type, why it asks, and the answers. A wash of paper
+        // lifts it off the glass.
         if root.it.kind == "card": Rectangle {
-            background: Theme.raised;
+            background: Theme.raised.with-alpha(0.62);
             border-radius: Theme.r-card;
             VerticalLayout {
                 padding: Theme.sp-4;
-                spacing: Theme.sp-2;
+                spacing: Theme.sp-3;
                 Text {
                     text: root.it.text;
                     wrap: word-wrap;
@@ -513,7 +871,7 @@ component RowView inherits Rectangle {
                     Text {
                         text: root.it.sub;
                         font-size: Theme.row;
-                        font-weight: 700;
+                        font-weight: 600;
                         color: Theme.label;
                     }
                     Text {
@@ -540,14 +898,14 @@ component RowView inherits Rectangle {
                     }
                 }
                 if root.it.value != "": Rectangle {
-                    background: Theme.plate;
+                    background: Theme.fill-2;
                     border-radius: Theme.r-row;
                     clip: true;
-                    height: min(typed.preferred-height + 2 * Theme.sp-2, root.it.state == "all" ? 100000px : 8 * 20px * Theme.text-scale + 2 * Theme.sp-2);
+                    height: min(typed.preferred-height + 2 * Theme.sp-3, root.it.state == "all" ? 100000px : 8 * 20px * Theme.text-scale + 2 * Theme.sp-3);
                     typed := Words {
-                        x: Theme.sp-2;
-                        y: Theme.sp-2;
-                        width: parent.width - 2 * Theme.sp-2;
+                        x: Theme.sp-3;
+                        y: Theme.sp-3;
+                        width: parent.width - 2 * Theme.sp-3;
                         text: root.it.value;
                         font-family: Theme.mono;
                         font-size: Theme.code;
@@ -559,14 +917,12 @@ component RowView inherits Rectangle {
                     font-size: Theme.caption;
                     color: Theme.label-2;
                 }
-                HorizontalLayout {
+                Buttons {
                     alignment: end;
-                    Buttons {
-                        list: root.it.buttons;
-                        key: root.it.key;
-                        button(k, id, x, t, b) => {
-                            root.button(k, id, x, t, b);
-                        }
+                    list: root.it.buttons;
+                    key: root.it.key;
+                    button(k, id, x, t, b) => {
+                        root.button(k, id, x, t, b);
                     }
                 }
             }
@@ -577,18 +933,20 @@ component RowView inherits Rectangle {
             background: Theme.fill-1;
             border-radius: Theme.r-card;
             HorizontalLayout {
-                padding: Theme.sp-3;
+                padding: Theme.sp-4;
                 spacing: Theme.sp-3;
                 Words {
                     horizontal-stretch: 1;
                     text: root.it.text;
                     font-size: Theme.row;
                 }
-                Buttons {
-                    list: root.it.buttons;
-                    key: root.it.key;
-                    button(k, id, x, t, b) => {
-                        root.button(k, id, x, t, b);
+                VerticalLayout {
+                    alignment: center;
+                    for b in root.it.buttons: RowButton {
+                        b: b;
+                        activated(x, top, bottom) => {
+                            root.button(root.it.key, b.id, x, top, bottom);
+                        }
                     }
                 }
             }
@@ -597,18 +955,15 @@ component RowView inherits Rectangle {
         // A run reopened from history: its steps, folded.
         if root.it.kind == "stored": VerticalLayout {
             spacing: Theme.sp-2;
-            HorizontalLayout {
-                alignment: start;
-                Buttons {
-                    list: root.it.buttons;
-                    key: root.it.key;
-                    button(k, id, x, t, b) => {
-                        root.button(k, id, x, t, b);
-                    }
+            Buttons {
+                list: root.it.buttons;
+                key: root.it.key;
+                button(k, id, x, t, b) => {
+                    root.button(k, id, x, t, b);
                 }
             }
             if root.it.value != "": Rectangle {
-                background: Theme.plate;
+                background: Theme.fill-2;
                 border-radius: Theme.r-plate;
                 VerticalLayout {
                     padding: Theme.sp-3;
@@ -632,7 +987,7 @@ component MenuItem inherits Rectangle {
     if root.r.header: Text {
         x: Theme.sp-3;
         width: parent.width - 2 * Theme.sp-3;
-        height: parent.height;
+        height: parent.height - Theme.sp-1;
         text: root.r.text;
         font-size: Theme.meta;
         color: Theme.label-3;
@@ -653,6 +1008,7 @@ component MenuItem inherits Rectangle {
 }
 
 export component OutputWindow inherits Window {
+    // Paper under the plate until the first one lands.
     background: Theme.base;
     default-font-family: Theme.font;
     default-font-size: Theme.body-size;
@@ -668,6 +1024,18 @@ export component OutputWindow inherits Window {
     // empty last frame.
     in property <bool> away: false;
     in property <string> hint;
+    // Something is still coming (an answer, a task): the dots breathe.
+    in property <bool> busy: false;
+    // The font the prose is set in. Rust may name another when the one in
+    // the theme cannot carry styles (see output.rs, PROSE_FONT).
+    in property <string> prose-font: Theme.font;
+
+    // The follow-up field at the foot.
+    in property <bool> follow-shown: true;
+    in property <bool> follow-enabled: true;
+    in property <string> follow-hint: "Ask a follow-up";
+    out property <bool> follow-focused: follow-input.has-focus;
+    out property <string> follow-text: follow-input.text;
 
     in property <bool> menu-open: false;
     in property <[OutMenuRow]> menu-rows;
@@ -678,18 +1046,47 @@ export component OutputWindow inherits Window {
     in property <length> menu-bottom;
 
     // What the window needs to show everything: Rust sizes a window that
-    // follows its transcript from this (output:glass).
-    out property <length> content-height: bar.height + col.preferred-height;
+    // follows its transcript from this (output:glass). An open menu asks
+    // for the room it needs, so a short window grows instead of cutting it.
+    // Nothing when the menu fits over its button: it opens upwards there.
+    property <length> menu-tall: min(menu-col.preferred-height, 360px * Theme.text-scale);
+    property <length> menu-need: !root.menu-open || root.menu-top - 4px - root.menu-tall >= 8px ? 0px
+        : root.menu-bottom + 4px + root.menu-tall + 12px;
+    out property <length> content-height: max(bar.height + col.preferred-height + foot.height, root.menu-need);
     out property <length> scroll-top: -flick.content-y;
     out property <length> scroll-height: flick.content-height;
     out property <length> view-height: flick.height;
     out property <length> column-width: col.width;
     // Follows new words down unless the person scrolled up.
     in-out property <bool> stick: true;
+    // The row a finished answer is shown from (its question, or its first
+    // line), and where that row's top is in the column.
+    in property <string> anchor;
+    property <length> anchor-top: 0px;
+    property <bool> landing: false;
+    // The wide block Left and Right scroll: its row, how far, and a count
+    // Rust turns over once per key.
+    in property <string> side-key;
+    in property <int> side-poke: 0;
+    in property <length> side-by: 0px;
+    callback side-wide(string, bool);
+
+    // Turns over while something is coming; the dots ease between its two
+    // states. Stopped, nothing asks for a frame.
+    property <bool> beat: false;
+    // Where the transcript is scrolling to; content-y eases after it.
+    property <length> aim: 0px;
+    property <length> lowest: min(0px, flick.height - flick.content-height);
+    // The thumb shows while the page moves or the pointer is on it.
+    property <bool> thumb-awake: false;
 
     callback row-button(string, string, length, length, length);
-    callback row-context(string);
+    callback row-context(string, length, length);
+    callback link(string);
+    callback follow(string);
     callback tool(string);
+    // The title-bar button Tab is on ("history", "close"...), or "".
+    in property <string> tool-focus;
     callback drag();
     callback maximize();
     callback title-context(length, length);
@@ -697,294 +1094,578 @@ export component OutputWindow inherits Window {
     callback menu-close();
     callback height-changed(length);
 
+    function go(y: length) {
+        root.aim = max(root.lowest, min(0px, y));
+        flick.content-y = root.aim;
+        root.stick = root.aim <= root.lowest + 48px;
+        root.thumb-awake = true;
+        idle.restart();
+    }
+
     public function scroll-by(dy: length) {
-        flick.content-y = max(min(0px, flick.height - flick.content-height), min(0px, flick.content-y - dy));
+        root.go(root.aim - dy);
     }
 
     public function scroll-home() {
-        flick.content-y = 0px;
+        root.go(0px);
     }
 
     public function scroll-end() {
+        root.go(root.lowest);
         root.stick = true;
-        flick.content-y = min(0px, flick.height - flick.content-height);
+    }
+
+    // A turn is whole: show it from its first row, not from its end. Only
+    // while the page was following: a person who scrolled keeps their place.
+    // The move waits a frame, so the rows just set have been laid out and
+    // the anchor row has said where it is.
+    public function land() {
+        root.landing = true;
+    }
+
+    public function focus-follow() {
+        follow-input.focus();
+    }
+
+    public function clear-follow() {
+        follow-input.text = "";
     }
 
     changed content-height => {
         root.height-changed(root.content-height);
     }
     changed scroll-height => {
-        flick.content-y = root.stick ? min(0px, flick.height - flick.content-height) : max(min(0px, flick.height - flick.content-height), flick.content-y);
+        if (root.stick) {
+            root.aim = root.lowest;
+            flick.content-y = root.aim;
+        } else {
+            root.aim = max(root.lowest, root.aim);
+            flick.content-y = root.aim;
+        }
     }
     changed view-height => {
-        flick.content-y = root.stick ? min(0px, flick.height - flick.content-height) : max(min(0px, flick.height - flick.content-height), flick.content-y);
-    }
-    changed scroll-top => {
-        root.stick = root.scroll-top >= flick.content-height - flick.height - 48px;
+        if (root.stick) {
+            root.aim = root.lowest;
+            flick.content-y = root.aim;
+        } else {
+            root.aim = max(root.lowest, root.aim);
+            flick.content-y = root.aim;
+        }
     }
 
-    sheet := Rectangle {
-        visible: !root.away;
+    Timer {
+        interval: 700ms;
+        running: root.busy && !root.away && !Theme.reduced-motion;
+        triggered => {
+            root.beat = !root.beat;
+        }
+    }
+
+    Timer {
+        interval: 16ms;
+        running: root.landing;
+        triggered => {
+            root.landing = false;
+            if (root.stick && root.anchor != "") {
+                // The row's top sits just under the fade below the title
+                // bar; an answer shorter than the view stays at its end.
+                root.aim = max(root.lowest, min(0px, Theme.sp-5 - root.anchor-top));
+                flick.content-y = root.aim;
+                root.stick = root.aim <= root.lowest;
+            }
+        }
+    }
+
+    idle := Timer {
+        interval: 1200ms;
+        running: root.thumb-awake;
+        triggered => {
+            root.thumb-awake = false;
+        }
+    }
+
+    GlassSurface {
+        slot: 0;
+        // The window is opaque and DWM rounds it: the plate fills it.
+        radius: 0px;
+        thick: true;
+        on: !root.away;
         width: root.width;
         height: root.height;
 
-        VerticalLayout {
-            // The title bar: held to move the window, double-clicked to
-            // maximise it, right-clicked for the window menu.
-            bar := Rectangle {
-                height: 44px * Theme.text-scale;
+        sheet := Rectangle {
+            visible: !root.away;
+            width: root.width;
+            height: root.height;
 
-                drag-touch := TouchArea {
-                    property <bool> armed: false;
-                    pointer-event(e) => {
-                        if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
-                            self.armed = true;
-                        }
-                        if (e.kind == PointerEventKind.up) {
-                            self.armed = false;
-                            if (e.button == PointerEventButton.right) {
-                                root.title-context(self.mouse-x, self.mouse-y);
+            VerticalLayout {
+                // The title bar: held to move the window, double-clicked to
+                // maximise it, right-clicked for the window menu.
+                bar := Rectangle {
+                    height: 48px * Theme.text-scale;
+
+                    drag-touch := TouchArea {
+                        property <bool> armed: false;
+                        pointer-event(e) => {
+                            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                self.armed = true;
+                            }
+                            if (e.kind == PointerEventKind.up) {
+                                self.armed = false;
+                                if (e.button == PointerEventButton.right) {
+                                    root.title-context(self.mouse-x, self.mouse-y);
+                                }
                             }
                         }
-                    }
-                    moved => {
-                        if (self.armed && self.pressed) {
-                            self.armed = false;
-                            root.drag();
-                        }
-                    }
-                    double-clicked => {
-                        root.maximize();
-                    }
-                }
-
-                HorizontalLayout {
-                    padding-left: Theme.sp-4;
-                    padding-right: Theme.sp-2;
-                    padding-top: 8px * Theme.text-scale;
-                    padding-bottom: 8px * Theme.text-scale;
-                    spacing: Theme.sp-1;
-                    Text {
-                        text: root.task-kind ? Glyph.pointer : Glyph.bubble;
-                        font-family: Theme.icons;
-                        font-size: 14px * Theme.text-scale;
-                        color: Theme.label-2;
-                        vertical-alignment: center;
-                        width: 22px * Theme.text-scale;
-                    }
-                    Text {
-                        text: root.sheet-title;
-                        font-size: Theme.caption;
-                        font-weight: 600;
-                        color: Theme.label;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
-                    // Says in words where the bar's next question goes.
-                    if root.target: VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            height: 20px * Theme.text-scale;
-                            width: next-cap.preferred-width + 2 * Theme.sp-2;
-                            border-radius: self.height / 2;
-                            background: Theme.accent-wash;
-                            next-cap := Text {
-                                text: "Next question";
-                                font-size: Theme.meta;
-                                font-weight: 600;
-                                color: Theme.accent-text;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                    if root.copy-all-shown: IconButton {
-                        glyph: root.copy-all-done ? Glyph.check : Glyph.copy;
-                        tip: "Copy conversation (Ctrl+Shift+C)";
-                        size: 28px * Theme.text-scale;
-                        glyph-size: 12px;
-                        clicked => {
-                            root.tool("copy-all");
-                        }
-                    }
-                    IconButton {
-                        glyph: Glyph.history;
-                        tip: "History (Ctrl+H)";
-                        size: 28px * Theme.text-scale;
-                        glyph-size: 12px;
-                        clicked => {
-                            root.tool("history");
-                        }
-                    }
-                    IconButton {
-                        glyph: Glyph.add;
-                        tip: "Start over";
-                        size: 28px * Theme.text-scale;
-                        glyph-size: 12px;
-                        clicked => {
-                            root.tool("new");
-                        }
-                    }
-                    IconButton {
-                        glyph: Glyph.minimize;
-                        tip: "Minimize (Ctrl+M)";
-                        size: 28px * Theme.text-scale;
-                        glyph-size: 12px;
-                        clicked => {
-                            root.tool("minimize");
-                        }
-                    }
-                    IconButton {
-                        glyph: Glyph.close;
-                        tip: "Close (Ctrl+W)";
-                        size: 28px * Theme.text-scale;
-                        glyph-size: 12px;
-                        clicked => {
-                            root.tool("close");
-                        }
-                    }
-                }
-
-                // A hairline only once the transcript scrolls beneath.
-                Rectangle {
-                    y: parent.height - 1px;
-                    width: parent.width;
-                    height: 1px;
-                    background: Theme.hairline;
-                    visible: root.scroll-top > 2px;
-                }
-            }
-
-            area := Rectangle {
-                min-height: 0px;
-                vertical-stretch: 1;
-
-                flick := Flickable {
-                    width: parent.width;
-                    height: parent.height;
-                    // The wheel scrolls; a drag selects text.
-                    interactive: false;
-                    content-width: self.width;
-                    content-height: col.preferred-height;
-
-                    col := VerticalLayout {
-                        // The reading measure: 640 px, centred once wider.
-                        width: min(flick.width, 640px * Theme.text-scale + 2 * Theme.sp-5);
-                        x: max(0px, (flick.width - self.width) / 2);
-                        height: self.preferred-height;
-                        padding-left: Theme.sp-5;
-                        padding-right: Theme.sp-5;
-                        padding-top: Theme.sp-1;
-                        padding-bottom: Theme.sp-5;
-
-                        for row in root.rows: RowView {
-                            it: row;
-                            button(k, id, x, t, b) => {
-                                root.row-button(k, id, x, t, b);
-                            }
-                            context(k) => {
-                                root.row-context(k);
-                            }
-                        }
-                    }
-                }
-
-                // The scroll thumb: visible whenever there is more than fits.
-                thumb := Rectangle {
-                    property <length> over: flick.content-height - flick.height;
-                    visible: self.over > 1px;
-                    width: thumb-touch.has-hover || thumb-touch.pressed ? 8px : 4px;
-                    x: parent.width - self.width - 3px;
-                    height: max(32px, flick.height * (flick.height / max(1px, flick.content-height)));
-                    y: self.over > 0px ? (-flick.content-y) / self.over * (flick.height - self.height) : 0px;
-                    border-radius: self.width / 2;
-                    background: thumb-touch.pressed ? Theme.label-3 : Theme.fill-3;
-
-                    thumb-touch := TouchArea {
                         moved => {
-                            if (self.pressed) {
-                                flick.content-y = max(0px - thumb.over, min(0px, flick.content-y - (self.mouse-y - self.pressed-y) * (thumb.over / max(1px, flick.height - thumb.height))));
+                            if (self.armed && self.pressed) {
+                                self.armed = false;
+                                root.drag();
+                            }
+                        }
+                        double-clicked => {
+                            root.maximize();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Theme.sp-4;
+                        padding-right: Theme.sp-2;
+                        spacing: Theme.sp-1;
+                        Text {
+                            text: root.task-kind ? Glyph.pointer : Glyph.bubble;
+                            font-family: Theme.icons;
+                            font-size: 14px * Theme.text-scale;
+                            color: Theme.label-2;
+                            vertical-alignment: center;
+                            width: 24px * Theme.text-scale;
+                        }
+                        Text {
+                            text: root.sheet-title;
+                            font-size: Theme.caption;
+                            font-weight: 600;
+                            color: Theme.label;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        // Says in words where the bar's next question goes.
+                        if root.target: VerticalLayout {
+                            alignment: center;
+                            padding-right: Theme.sp-1;
+                            Rectangle {
+                                height: 20px * Theme.text-scale;
+                                width: next-cap.preferred-width + 2 * Theme.sp-2;
+                                border-radius: self.height / 2;
+                                background: Theme.accent-wash;
+                                next-cap := Text {
+                                    text: "Next question";
+                                    font-size: Theme.meta;
+                                    font-weight: 600;
+                                    color: Theme.label;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        if root.copy-all-shown: VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                glyph: root.copy-all-done ? Glyph.check : Glyph.copy;
+                                tip: "Copy conversation (Ctrl+Shift+C)";
+                                size: Theme.target * Theme.text-scale;
+                                glyph-size: 13px;
+                                focusable: false;
+                                clicked => {
+                                    root.tool("copy-all");
+                                }
+                                FocusRing {
+                                    on: root.tool-focus == "copy-all";
+                                    radius: parent.border-radius;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                glyph: Glyph.history;
+                                tip: "History (Ctrl+H)";
+                                size: Theme.target * Theme.text-scale;
+                                glyph-size: 13px;
+                                focusable: false;
+                                clicked => {
+                                    root.tool("history");
+                                }
+                                FocusRing {
+                                    on: root.tool-focus == "history";
+                                    radius: parent.border-radius;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                glyph: Glyph.add;
+                                tip: "New conversation (Ctrl+N)";
+                                size: Theme.target * Theme.text-scale;
+                                glyph-size: 13px;
+                                focusable: false;
+                                clicked => {
+                                    root.tool("new");
+                                }
+                                FocusRing {
+                                    on: root.tool-focus == "new";
+                                    radius: parent.border-radius;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                glyph: Glyph.minimize;
+                                tip: "Minimize (Ctrl+M)";
+                                size: Theme.target * Theme.text-scale;
+                                glyph-size: 13px;
+                                focusable: false;
+                                clicked => {
+                                    root.tool("minimize");
+                                }
+                                FocusRing {
+                                    on: root.tool-focus == "minimize";
+                                    radius: parent.border-radius;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                glyph: Glyph.close;
+                                tip: "Close (Ctrl+W)";
+                                size: Theme.target * Theme.text-scale;
+                                glyph-size: 13px;
+                                focusable: false;
+                                clicked => {
+                                    root.tool("close");
+                                }
+                                FocusRing {
+                                    on: root.tool-focus == "close";
+                                    radius: parent.border-radius;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                area := Rectangle {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    flick := Flickable {
+                        width: parent.width;
+                        height: parent.height;
+                        // The wheel scrolls; a drag selects text.
+                        interactive: false;
+                        content-width: self.width;
+                        content-height: col.preferred-height;
+                        // The page eases to where it is going, whether a
+                        // wheel notch, a key or new words sent it there. A
+                        // drag of the thumb is followed at once.
+                        animate content-y {
+                            duration: thumb-touch.pressed || Theme.reduced-motion ? 0ms : 160ms;
+                            easing: Motion.ease-out;
+                        }
+
+                        // Under the rows: a wheel notch nothing above it took.
+                        TouchArea {
+                            width: flick.width;
+                            height: max(flick.height, col.preferred-height);
+                            scroll-event(e) => {
+                                root.go(root.aim + e.delta-y);
+                                return accept;
+                            }
+
+                            col := VerticalLayout {
+                                // The reading measure: 560 px, centred once
+                                // the window is wider.
+                                width: min(flick.width, 560px * Theme.text-scale + 2 * Theme.sp-5);
+                                x: max(0px, (flick.width - self.width) / 2);
+                                height: self.preferred-height;
+                                padding-left: Theme.sp-5;
+                                padding-right: Theme.sp-5;
+                                padding-top: Theme.sp-1;
+                                padding-bottom: Theme.sp-4;
+
+                                for row in root.rows: RowView {
+                                    it: row;
+                                    beat: root.beat;
+                                    prose-font: root.prose-font;
+                                    anchored: row.key == root.anchor;
+                                    placed(y) => {
+                                        root.anchor-top = y;
+                                    }
+                                    side-on: root.side-key != "" && row.key == root.side-key;
+                                    side-poke: root.side-poke;
+                                    side-by: root.side-by;
+                                    side-wide(w) => {
+                                        root.side-wide(row.key, w);
+                                    }
+                                    button(k, id, x, t, b) => {
+                                        root.row-button(k, id, x, t, b);
+                                    }
+                                    context(k, x, y) => {
+                                        root.row-context(k, x, y);
+                                    }
+                                    link(url) => {
+                                        root.link(url);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Scrolled: what leaves under the title bar fades out,
+                    // so a line there is never sliced in half.
+                    Rectangle {
+                        property <color> tone: Theme.raised.mix(Theme.plate, 0.5);
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: Theme.sp-5;
+                        background: @linear-gradient(180deg, self.tone 0%, self.tone.transparentize(1) 100%);
+                        opacity: flick.content-y < -1px ? 1 : 0;
+                        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+                    }
+
+                    // More below: the last line in view fades out the
+                    // same way, so the page never ends in a sliced one.
+                    Rectangle {
+                        property <color> tone: Theme.raised.mix(Theme.plate, 0.5);
+                        x: 0;
+                        y: parent.height - self.height;
+                        width: parent.width;
+                        height: Theme.sp-5;
+                        background: @linear-gradient(180deg, self.tone.transparentize(1) 0%, self.tone 100%);
+                        opacity: flick.content-y > root.lowest + 1px ? 1 : 0;
+                        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+                    }
+
+                    // New words are arriving below what is in view.
+                    if !root.stick && root.busy: Rectangle {
+                        accessible-role: button;
+                        accessible-label: "Jump to latest";
+                        accessible-action-default => {
+                            root.scroll-end();
+                        }
+                        width: latest.preferred-width + 2 * Theme.sp-4;
+                        height: Theme.target * Theme.text-scale;
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - self.height - Theme.sp-2;
+                        border-radius: self.height / 2;
+                        background: latest-touch.pressed ? Theme.plate : Theme.raised;
+                        drop-shadow-blur: Theme.shadow-soft-blur;
+                        drop-shadow-offset-y: Theme.shadow-soft-y;
+                        drop-shadow-color: Theme.shadow-soft;
+                        latest := Text {
+                            accessible-role: none;
+                            text: "Jump to latest";
+                            font-size: Theme.caption;
+                            font-weight: 600;
+                            color: Theme.label;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        latest-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.scroll-end();
+                            }
+                        }
+                    }
+
+                    // The scroll thumb: there while the page moves or the
+                    // pointer is near it, gone a moment after.
+                    thumb := Rectangle {
+                        property <length> over: flick.content-height - flick.height;
+                        visible: self.over > 1px;
+                        width: thumb-touch.has-hover || thumb-touch.pressed ? 8px : 4px;
+                        x: parent.width - self.width - 4px;
+                        height: max(32px, flick.height * (flick.height / max(1px, flick.content-height)));
+                        y: self.over > 0px ? (-flick.content-y) / self.over * (flick.height - self.height) : 0px;
+                        border-radius: self.width / 2;
+                        background: thumb-touch.pressed ? Theme.label-3 : Theme.fill-4;
+                        opacity: root.thumb-awake || thumb-touch.has-hover || thumb-touch.pressed ? 1 : 0;
+                        animate opacity { duration: Theme.reveal; easing: Motion.ease-out; }
+                        animate width { duration: Theme.reduced-motion ? 0ms : Theme.fast; easing: Motion.ease-out; }
+
+                        thumb-touch := TouchArea {
+                            // 24 px to catch, to the window's edge: the
+                            // margin the words leave free.
+                            x: parent.width + 4px - Theme.sp-5;
+                            width: Theme.sp-5;
+                            moved => {
+                                if (self.pressed) {
+                                    root.go(root.aim - (self.mouse-y - self.pressed-y) * (thumb.over / max(1px, flick.height - thumb.height)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // The next question, asked here: it goes to this window.
+                foot := Rectangle {
+                    height: root.follow-shown ? 40px * Theme.text-scale + Theme.sp-3 + Theme.sp-4 : 0px;
+                    if root.follow-shown: Rectangle {
+                        x: Theme.sp-4;
+                        y: Theme.sp-3;
+                        width: parent.width - 2 * Theme.sp-4;
+                        height: 40px * Theme.text-scale;
+                        border-radius: self.height / 2;
+                        background: follow-input.has-focus ? Theme.fill-2 : Theme.fill-1;
+                        animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+                        Text {
+                            x: Theme.sp-4;
+                            width: parent.width - Theme.sp-4 - 44px * Theme.text-scale;
+                            height: parent.height;
+                            visible: follow-input.text == "";
+                            text: root.follow-hint;
+                            font-size: Theme.row;
+                            // On the field's wash: the darker slate.
+                            color: Theme.label-2;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        send := IconButton {
+                            x: parent.width - self.width - Theme.sp-1;
+                            y: (parent.height - self.height) / 2;
+                            glyph: "\u{E724}";
+                            tip: "Send (Enter)";
+                            size: Theme.target * Theme.text-scale;
+                            glyph-size: 13px;
+                            focusable: false;
+                            enabled: root.follow-enabled && follow-input.text != "";
+                            active: self.enabled;
+                            clicked => {
+                                root.follow(follow-input.text);
+                            }
+                        }
+                    }
+                    follow-input := TextInput {
+                        visible: root.follow-shown;
+                        x: 2 * Theme.sp-4;
+                        y: Theme.sp-3;
+                        width: parent.width - 3 * Theme.sp-4 - 44px * Theme.text-scale;
+                        height: 40px * Theme.text-scale;
+                        single-line: true;
+                        font-size: Theme.row;
+                        color: Theme.label;
+                        selection-background-color: Theme.selection;
+                        selection-foreground-color: Theme.label;
+                        vertical-alignment: center;
+                        accessible-label: root.follow-hint;
+                        accepted => {
+                            if (root.follow-enabled && self.text != "") {
+                                root.follow(self.text);
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Move and Size from the keyboard say what the arrows do.
-        if root.hint != "": Rectangle {
-            x: Theme.sp-3;
-            y: root.height - self.height - Theme.sp-3;
-            width: root.width - 2 * Theme.sp-3;
-            height: 36px * Theme.text-scale;
-            border-radius: Theme.r-row;
-            background: Theme.raised;
-            Text {
-                text: root.hint;
-                font-size: Theme.caption;
-                color: Theme.label;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            // Move and Size from the keyboard say what the arrows do.
+            if root.hint != "": Rectangle {
+                x: Theme.sp-3;
+                y: root.height - self.height - Theme.sp-3;
+                width: root.width - 2 * Theme.sp-3;
+                height: 40px * Theme.text-scale;
+                border-radius: Theme.r-plate;
+                background: Theme.raised;
+                drop-shadow-blur: Theme.shadow-soft-blur;
+                drop-shadow-offset-y: Theme.shadow-soft-y;
+                drop-shadow-color: Theme.shadow-soft;
+                Text {
+                    text: root.hint;
+                    font-size: Theme.caption;
+                    color: Theme.label;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
         }
     }
 
-    // A menu (Retry with another model, the window menu): under its
-    // button, or above it when there is no room below, never cut by the
-    // window's edge; past both it scrolls.
-    if root.menu-open: Rectangle {
+    // A menu (More, Retry with another model, a row's menu, the window
+    // menu): under its button, above it when there is no room below, and
+    // otherwise wherever it fits whole. The window grows to make that room
+    // (menu-need); only in a window the person has sized small does a long
+    // list scroll.
+    menu-layer := Rectangle {
+        visible: root.menu-open;
         width: root.width;
         height: root.height;
 
         TouchArea {
+            enabled: root.menu-open;
             clicked => {
                 root.menu-close();
             }
         }
 
         panel := Rectangle {
+            property <length> want: min(menu-col.preferred-height, 360px * Theme.text-scale);
             width: min(root.width - 16px, 280px * Theme.text-scale);
-            height: min(menu-col.preferred-height, root.height - 16px);
+            height: min(self.want, root.height - 16px);
             x: max(8px, min(root.menu-x, root.width - self.width - 8px));
-            y: root.menu-bottom + 4px + self.height <= root.height - 8px ? root.menu-bottom + 4px : max(8px, root.menu-top - 4px - self.height);
+            y: root.menu-bottom + 4px + self.height <= root.height - 8px ? root.menu-bottom + 4px
+                : root.menu-top - 4px - self.height >= 8px ? root.menu-top - 4px - self.height
+                : max(8px, root.height - self.height - 8px);
             background: Theme.raised;
             border-radius: Theme.r-card;
-            drop-shadow-blur: 24px;
-            drop-shadow-color: #5A3A3A33;
-            clip: true;
+            drop-shadow-blur: Theme.shadow-blur;
+            drop-shadow-offset-y: Theme.shadow-y;
+            drop-shadow-color: Theme.shadow;
 
             TouchArea { }
 
-            Flickable {
-                width: parent.width;
-                height: parent.height;
-                interactive: false;
-                content-width: self.width;
-                content-height: menu-col.preferred-height;
+            Rectangle {
+                border-radius: parent.border-radius;
+                clip: true;
+                Flickable {
+                    width: parent.width;
+                    height: parent.height;
+                    interactive: false;
+                    content-width: self.width;
+                    content-height: menu-col.preferred-height;
 
-                menu-col := VerticalLayout {
-                    width: panel.width;
-                    height: self.preferred-height;
-                    padding: Theme.sp-1;
+                    menu-col := VerticalLayout {
+                        width: panel.width;
+                        height: self.preferred-height;
+                        padding: Theme.sp-1;
 
-                    if root.menu-rows.length == 0: Text {
-                        text: root.menu-empty;
-                        height: 36px * Theme.text-scale;
-                        font-size: Theme.row;
-                        color: Theme.label-3;
-                        vertical-alignment: center;
-                        horizontal-alignment: center;
-                    }
-                    for r[i] in root.menu-rows: MenuItem {
-                        r: r;
-                        marked: i == root.menu-mark;
-                        picked => {
-                            root.menu-picked(i);
+                        if root.menu-rows.length == 0: Text {
+                            text: root.menu-empty;
+                            height: 36px * Theme.text-scale;
+                            font-size: Theme.row;
+                            color: Theme.label-3;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                        for r[i] in root.menu-rows: MenuItem {
+                            r: r;
+                            marked: i == root.menu-mark;
+                            picked => {
+                                root.menu-picked(i);
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    // Every icon's name, over everything else.
+    TipLayer { }
 }

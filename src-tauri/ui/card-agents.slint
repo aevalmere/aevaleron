@@ -1,12 +1,17 @@
-// The agents notification (renderer/agents.html): the head is the session
-// that just changed, with its state dot, its name and where it runs, and one
-// line of its message that opens to eight when the pointer rests on it.
-// Under a hairline, every session with what it started nested under it,
-// each with its own state and time. A click goes to that agent's window; a
-// right click puts it away. The window is the card (opaque), so it never
-// takes the keyboard and nothing here needs focus.
+// The agents notification (src/ui/cards.rs): the head is the session that
+// just changed, with its mark, its name and where it runs, and one line of
+// its message that opens to eight when the pointer rests on it. Under a
+// gap, every session with what it started set in under it, each with its
+// own state and time. A click goes to that agent's window; a right click
+// puts it away.
+//
+// The window is see-through and a margin wider than the card on every
+// side: the card is thin glass, and its soft shadow falls in that margin.
+// Rust sizes the window once, for the open card, so resting the pointer on
+// it only swaps the words: nothing is resized while they fade.
 
-import { Theme } from "theme.slint";
+import { Theme, Motion, Glyph, Keycap } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 
 export struct AgentRow {
     name: string,
@@ -15,113 +20,296 @@ export struct AgentRow {
     text: string,
     // "working", "done" or "needs-you".
     state: string,
-    // Nested under the row above it, and the last of those.
+    // Started by the row above it: set in by one step.
     child: bool,
-    last: bool,
-    // Its children follow.
-    parent: bool,
-    // The "N more in the tray menu" line, its words in `text`.
-    more: bool,
-}
-
-component Key inherits Rectangle {
-    in property <string> text;
-
-    width: max(24px, key-text.preferred-width + 8px);
-    height: key-text.preferred-height + 2px;
-    border-radius: Theme.r-key;
-    background: Theme.fill-1;
-
-    key-text := Text {
-        text: root.text;
-        font-size: Theme.meta;
-        color: Theme.label-2;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
-// A branch line of the tree.
-component Branch inherits Rectangle {
-    background: Theme.slate-mist;
 }
 
 export component AgentsWindow inherits Window {
-    background: Theme.base;
+    background: transparent;
     default-font-family: Theme.font;
 
-    // "done", "needs-you" or "info" (the app's own messages: no dot).
+    // "done", "needs-you" or "info" (the app's own messages: no mark).
     in property <string> kind: "info";
-    // Not `title`: that is the window's own.
+    // Not "title": that is the window's own.
     in property <string> head-title;
     in property <string> place;
     in property <string> detail;
     in property <bool> alt-tab: false;
+    // What a click on the head does, for a screen reader ("Go to the
+    // agent", "Cancel", "Open Settings").
+    in property <string> click-does: "Go to the agent";
     in property <[AgentRow]> rows;
-    // The head's own children hang from under its dot.
-    in property <bool> stem: false;
+    // What does not fit, in words: "2 more need you", "3 more in the tray menu".
+    in property <string> foot;
+    // A sleep, restart or shutdown is counting down: the whole message
+    // shows, since it says how to call it off.
+    in property <bool> countdown: false;
+    // The message may open while the pointer rests on the card (Settings).
+    in property <bool> expand: false;
     // The pointer is on the card.
     in property <bool> hover: false;
     // The whole message shows.
     in property <bool> open: false;
-    // Lifting away: the words go before the window does.
-    in property <bool> leaving: false;
+    // The card is in place. False, it is above its place and clear: where
+    // it arrives from, and where it leaves to.
+    in property <bool> shown: false;
 
-    // How tall the card is now, and whether the message has more lines.
-    out property <length> content-height: col.preferred-height;
-    out property <bool> can-open: root.detail != "" && full.preferred-height > line.preferred-height + 1px;
+    // The room round the card for its shadow.
+    out property <length> margin: 24px;
+    // The tallest the card gets while it is up: what the window is sized for.
+    out property <length> content-height: root.whole || (root.expand && root.can-open) ? root.tall : root.short;
+    // How tall the card is now.
+    out property <length> card-height: root.whole || root.open ? root.tall : root.short;
+    out property <bool> can-open: !root.countdown && root.detail != "" && full.preferred-height > one.preferred-height + 1px;
 
     callback open-head();
     callback open-row(int);
     callback dismiss();
+    // The pointer came onto the card (true) or left it.
+    callback hovered(bool);
 
-    property <length> dot-x: 16px;
-    property <length> text-x: 32px;
-    property <length> row-line: 20px * Theme.text-scale;
-    property <length> head-right: root.alt-tab ? Theme.sp-4 + keys-row.preferred-width + Theme.sp-3 : Theme.sp-4;
-    property <length> head-avail: root.width - root.text-x - root.head-right;
+    property <bool> pointer-on: head-touch.has-hover;
+    changed pointer-on => {
+        root.hovered(root.pointer-on);
+    }
+
+    property <bool> whole: root.countdown && root.detail != "";
+    property <bool> marked: root.kind != "info";
+    property <length> pad: Theme.sp-4;
+    property <length> text-x: root.marked ? root.pad + 8px + Theme.sp-3 : root.pad;
+    property <length> title-line: 24px * Theme.text-scale;
+    property <length> row-h: Theme.target * Theme.text-scale;
+    property <bool> tail: root.rows.length > 0 || root.foot != "";
+    // The Alt+Tab cap, and "opens" after it while the name and the place
+    // still fit beside both: the word gives way before the place does.
+    property <length> head-room: card.width - root.text-x - root.pad;
+    property <length> keys-full: keys-cap.width + Theme.sp-1 + keys-word.preferred-width;
+    property <bool> keys-say: root.head-room - root.keys-full - Theme.sp-3 >= title-text.preferred-width + Theme.sp-2 + place-text.want;
+    property <length> keys-w: !root.alt-tab ? 0px : (root.keys-say ? root.keys-full : keys-cap.width) + Theme.sp-3;
+    property <length> head-avail: root.head-room - root.keys-w;
+    property <length> detail-avail: card.width - root.text-x - root.pad;
+    property <length> detail-short: root.detail == "" ? 0px : one.preferred-height;
+    property <length> detail-tall: root.detail == "" ? 0px : min(full.preferred-height, 8 * one.preferred-height);
+    property <length> rest: root.pad + root.title-line + (root.tail ? Theme.sp-2 + root.rows.length * root.row-h + (root.foot != "" ? root.row-h : 0px) + Theme.sp-2 : root.pad);
+    property <length> short: root.rest + root.detail-short;
+    property <length> tall: root.rest + root.detail-tall;
     property <string> sep: "\u{b7}\u{a0}\u{a0}";
 
-    // Measures for the message: one line, and all of it wrapped.
-    line := Text {
+    // Measures for the message: one line, and all of it wrapped. Neither
+    // is read out; the card's button carries the words (head-touch).
+    one := Text {
+        accessible-role: none;
         opacity: 0;
         text: "X";
-        font-size: Theme.caption;
+        font-size: Theme.t-small;
     }
 
     full := Text {
+        accessible-role: none;
         opacity: 0;
-        width: root.head-avail;
+        width: root.detail-avail;
         text: root.detail;
-        font-size: Theme.caption;
+        font-size: Theme.t-small;
         wrap: word-wrap;
     }
 
-    Rectangle {
-        width: root.width;
-        height: root.height;
-        background: root.hover ? Theme.raised : Theme.base;
-        animate background { duration: Theme.fast; }
-    }
+    card := GlassSurface {
+        // It drops the last few pixels into place as it clears, and lifts
+        // the same way, quicker. With reduced motion it only fades.
+        property <length> lift: root.shown ? 0px : -Theme.rise;
+        animate lift {
+            duration: Theme.reduced-motion ? 0ms : root.shown ? Theme.arrive : 220ms;
+            easing: Motion.ease-out;
+        }
 
-    Rectangle {
-        width: root.width;
-        height: root.height;
-        opacity: root.leaving ? 0 : 1;
-        animate opacity { duration: Theme.reduced-motion ? 0ms : 220ms; }
+        slot: 0;
+        radius: Theme.r-card;
+        x: root.margin;
+        y: root.margin + self.lift;
+        width: root.width - 2 * root.margin;
+        height: root.card-height;
+        opacity: root.shown ? 1 : 0;
+        animate opacity {
+            duration: root.shown ? Theme.arrive : Theme.reduced-motion ? 150ms : 220ms;
+            easing: Motion.ease-out;
+        }
 
-        col := VerticalLayout {
-            alignment: start;
+        // The pointer is on it: a little more light.
+        Rectangle {
+            border-radius: Theme.r-card;
+            background: #ffffff;
+            opacity: root.hover ? 0.28 : 0;
+            animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+        }
 
-            head := Rectangle {
-                height: head-col.preferred-height;
+        // Everything on the card sits inside this touch area, so it hears
+        // the pointer come onto the card and leave it wherever on the card
+        // it is, rows included (src/ui/cards.rs: nothing polls for it). A
+        // press anywhere but a row goes to the head's session.
+        head-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: root.head-title + (root.detail != "" ? ". " + root.detail : "");
+            accessible-description: root.click-does;
+            accessible-action-default => {
+                root.open-head();
+            }
+            mouse-cursor: pointer;
+            clicked => {
+                root.open-head();
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                    root.dismiss();
+                }
+            }
 
-                TouchArea {
-                    width: parent.width;
+            // The mark says which kind of news this is by its shape, not only
+            // by its colour: a tick for finished, a ringed dot for needs you.
+            if root.kind == "done": Text {
+                x: root.pad - 2px;
+                y: root.pad;
+                width: 12px;
+                height: root.title-line;
+                text: Glyph.check;
+                font-family: Theme.icons;
+                font-size: 12px * Theme.text-scale;
+                color: Theme.label-2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            if root.kind == "needs-you": Rectangle {
+                x: root.pad - 4px;
+                y: root.pad + (root.title-line - self.height) / 2;
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: Theme.blush.with-alpha(0.4);
+
+                Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.danger;
+                }
+            }
+
+            // The name, then where it runs, which gives way first, to a stub.
+            title-text := Text {
+                x: root.text-x;
+                y: root.pad;
+                width: max(0px, min(self.preferred-width, root.head-avail - place-text.width - Theme.sp-2));
+                height: root.title-line;
+                text: root.head-title;
+                font-size: Theme.t-small;
+                font-weight: 600;
+                color: Theme.label;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            place-text := Text {
+                property <length> want: root.place == "" ? 0px : self.preferred-width;
+
+                x: title-text.x + title-text.width + Theme.sp-2;
+                y: root.pad;
+                width: min(self.want, max(min(64px, self.want), root.head-avail - title-text.preferred-width - Theme.sp-2));
+                height: root.title-line;
+                visible: root.place != "";
+                text: root.sep + root.place;
+                font-size: Theme.t-small;
+                color: Theme.label-2;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // "Alt+Tab opens", while Alt+Tab would jump to this agent: the
+            // keys and what they do, so they are not two bare caps.
+            Rectangle {
+                visible: root.alt-tab;
+                x: parent.width - root.pad - self.width;
+                y: root.pad;
+                width: root.keys-w - Theme.sp-3;
+                height: root.title-line;
+                accessible-role: text;
+                accessible-label: "Alt+Tab opens it";
+
+                keys-cap := Keycap {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    text: "Alt+Tab";
+                }
+
+                keys-word := Text {
+                    x: keys-cap.width + Theme.sp-1;
                     height: parent.height;
+                    visible: root.keys-say;
+                    text: "opens";
+                    font-size: Theme.t-caption;
+                    color: Theme.label-2;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            // The message: one line, or all of it. The two cross over as the
+            // card opens; the card itself changes height in one step.
+            if root.detail != "": Rectangle {
+                x: root.text-x;
+                y: root.pad + root.title-line;
+                width: root.detail-avail;
+                height: root.card-height - root.rest;
+
+                Text {
+                    width: parent.width;
+                    height: one.preferred-height;
+                    text: root.detail;
+                    accessible-role: none;
+                    font-size: Theme.t-small;
+                    color: Theme.label-2;
+                    overflow: elide;
+                    opacity: root.whole || root.open ? 0 : 1;
+                    animate opacity { duration: Theme.reveal; easing: Motion.ease-out; }
+                }
+
+                Text {
+                    width: parent.width;
+                    height: root.detail-tall;
+                    text: root.detail;
+                    accessible-role: none;
+                    font-size: Theme.t-small;
+                    color: Theme.label-2;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    opacity: root.whole || root.open ? 1 : 0;
+                    animate opacity { duration: Theme.reveal; easing: Motion.ease-out; }
+                }
+            }
+
+            // Every session, under a gap, with what it started set in under it.
+            for r[i] in root.rows: Rectangle {
+                property <length> left: r.child ? root.text-x + Theme.sp-4 : root.text-x;
+                property <length> mark-x: r.child ? root.text-x : root.pad;
+                property <length> avail: self.width - self.left - root.pad - 2 * Theme.sp-2;
+                property <length> host-want: r.place == "" ? 0px : host-text.preferred-width;
+                property <length> host-w: min(self.host-want, max(min(64px, self.host-want), self.avail - name-text.preferred-width - status-text.preferred-width));
+
+                x: 0px;
+                y: root.card-height - Theme.sp-2 - (root.foot != "" ? root.row-h : 0px) - (root.rows.length - i) * root.row-h;
+                width: parent.width;
+                height: root.row-h;
+
+                row-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: r.name + ", " + r.text;
+                    accessible-action-default => {
+                        root.open-row(i);
+                    }
                     mouse-cursor: pointer;
                     clicked => {
-                        root.open-head();
+                        root.open-row(i);
                     }
                     pointer-event(e) => {
                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
@@ -130,257 +318,74 @@ export component AgentsWindow inherits Window {
                     }
                 }
 
-                // Finished or needs you.
-                if root.kind != "info": Rectangle {
-                    x: root.dot-x;
-                    y: Theme.sp-3 + root.row-line / 2 - 4px;
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: root.kind == "needs-you" ? Theme.blush : Theme.slate-soft;
-                }
-
-                if root.stem: Branch {
-                    x: root.dot-x + 4px;
-                    y: Theme.sp-3 + root.row-line / 2 + 7px;
-                    width: 1px;
-                    height: max(0px, parent.height - self.y);
-                }
-
-                head-col := VerticalLayout {
-                    padding-top: Theme.sp-3;
-                    padding-bottom: Theme.sp-3;
-                    padding-left: root.text-x;
-                    padding-right: root.head-right;
-
-                    HorizontalLayout {
-                        spacing: 5px;
-                        height: root.row-line;
-
-                        // The app shrinks first, to a stub, before the name does.
-                        title-text := Text {
-                            width: max(0px, min(self.preferred-width, root.head-avail - place-text.width - 5px));
-                            text: root.head-title;
-                            font-size: Theme.row;
-                            font-weight: 600;
-                            color: Theme.label;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-
-                        place-text := Text {
-                            property <length> want: root.place == "" ? 0px : self.preferred-width;
-                            width: min(self.want, max(min(64px, self.want), root.head-avail - title-text.preferred-width - 5px));
-                            visible: root.place != "";
-                            text: root.sep + root.place;
-                            font-size: Theme.caption;
-                            color: Theme.label-2;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-
-                        Rectangle {
-                            horizontal-stretch: 1;
-                        }
-                    }
-
-                    // One line closed, up to eight open.
-                    if root.detail != "": Rectangle {
-                        height: root.open ? min(full.preferred-height, 8 * line.preferred-height) : line.preferred-height;
-                        clip: true;
-                        animate height { duration: Theme.morph; }
-
-                        if !root.open: Text {
-                            width: parent.width;
-                            height: line.preferred-height;
-                            text: root.detail;
-                            font-size: Theme.caption;
-                            color: Theme.label-2;
-                            overflow: elide;
-                        }
-
-                        if root.open: Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: root.detail;
-                            font-size: Theme.caption;
-                            color: Theme.label-2;
-                            wrap: word-wrap;
-                            overflow: elide;
-                        }
-                    }
-                }
-
-                // Alt and Tab, while Alt+Tab would jump somewhere.
                 Rectangle {
-                    visible: root.alt-tab;
-                    x: parent.width - Theme.sp-4 - self.width;
-                    y: Theme.sp-3;
-                    width: keys-row.preferred-width;
-                    height: root.row-line;
+                    x: Theme.sp-2;
+                    width: parent.width - 2 * Theme.sp-2;
+                    border-radius: Theme.r-row;
+                    background: row-touch.pressed ? Theme.fill-3 : row-touch.has-hover ? Theme.fill-2 : transparent;
+                    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+                }
 
-                    keys-row := HorizontalLayout {
-                        spacing: Theme.sp-1;
-                        alignment: center;
+                // Working is a ring, finished a small dot, needs you a full one.
+                Rectangle {
+                    property <length> size: r.state == "done" ? 6px : 8px;
 
-                        VerticalLayout {
-                            alignment: center;
-                            Key {
-                                text: "Alt";
-                            }
-                        }
+                    x: parent.mark-x + (8px - self.size) / 2;
+                    y: (parent.height - self.size) / 2;
+                    width: self.size;
+                    height: self.size;
+                    border-radius: self.size / 2;
+                    // Finished is slate, not the soft slate: a mark has to
+                    // show against the glass (3:1), not only by its size.
+                    background: r.state == "working" ? transparent : r.state == "needs-you" ? Theme.danger : Theme.label-2;
+                    border-width: r.state == "working" ? 1.5px : 0px;
+                    border-color: Theme.label-2;
+                }
 
-                        VerticalLayout {
-                            alignment: center;
-                            Key {
-                                text: "Tab";
-                            }
-                        }
-                    }
+                // The name, where it runs (which gives way first, to a stub)
+                // and its own time at the right.
+                name-text := Text {
+                    x: parent.left;
+                    width: max(0px, min(self.preferred-width, parent.avail - parent.host-w - status-text.preferred-width));
+                    text: r.name;
+                    font-size: Theme.t-small;
+                    color: Theme.label;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                host-text := Text {
+                    x: name-text.x + name-text.width + Theme.sp-2;
+                    width: parent.host-w;
+                    visible: r.place != "";
+                    text: root.sep + r.place;
+                    font-size: Theme.t-caption;
+                    color: row-touch.has-hover ? Theme.label : Theme.label-2;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                status-text := Text {
+                    x: parent.width - root.pad - self.width;
+                    width: self.preferred-width;
+                    text: r.text;
+                    font-size: Theme.t-caption;
+                    font-weight: r.state == "needs-you" ? 600 : 400;
+                    color: r.state == "needs-you" || row-touch.has-hover ? Theme.label : Theme.label-2;
+                    vertical-alignment: center;
                 }
             }
 
-            // Every session under a hairline, with what it started under it.
-            if root.rows.length > 0: VerticalLayout {
-                padding-bottom: Theme.sp-2;
-
-                HorizontalLayout {
-                    padding-left: Theme.sp-4;
-                    padding-right: Theme.sp-4;
-                    Rectangle {
-                        height: 1px;
-                        background: Theme.hairline;
-                    }
-                }
-
-                Rectangle {
-                    height: 4px;
-                    if root.stem: Branch {
-                        x: root.dot-x + 4px;
-                        y: 0px;
-                        width: 1px;
-                        height: parent.height;
-                    }
-                }
-
-                for r[i] in root.rows: Rectangle {
-                    height: line.preferred-height + (r.child ? 6px : 10px);
-
-                    row-touch := TouchArea {
-                        width: parent.width;
-                        height: parent.height;
-                        mouse-cursor: r.more ? MouseCursor.default : MouseCursor.pointer;
-                        clicked => {
-                            if (!r.more) {
-                                root.open-row(i);
-                            }
-                        }
-                        pointer-event(e) => {
-                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                                root.dismiss();
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        x: Theme.sp-2;
-                        width: parent.width - 2 * Theme.sp-2;
-                        height: parent.height;
-                        border-radius: Theme.r-row;
-                        background: row-touch.has-hover && !r.more ? Theme.fill-1 : transparent;
-                    }
-
-                    // The branches: a line down from under a session's dot, an
-                    // arm out to each of its children's dots.
-                    if r.parent: Branch {
-                        x: root.dot-x + 4px;
-                        y: parent.height / 2 + 7px;
-                        width: 1px;
-                        height: max(0px, parent.height / 2 - 7px);
-                    }
-
-                    if r.child: Branch {
-                        x: root.dot-x + 4px;
-                        y: 0px;
-                        width: 1px;
-                        height: r.last ? parent.height / 2 + 1px : parent.height;
-                    }
-
-                    if r.child: Branch {
-                        x: root.dot-x + 4px;
-                        y: parent.height / 2;
-                        width: root.text-x - root.dot-x - 4px;
-                        height: 1px;
-                    }
-
-                    if !r.more: Rectangle {
-                        x: r.child ? root.text-x : root.dot-x;
-                        y: (parent.height - self.height) / 2;
-                        width: r.child ? 6px : 8px;
-                        height: self.width;
-                        border-radius: self.width / 2;
-                        background: r.state == "working" ? transparent : r.state == "needs-you" ? Theme.blush : Theme.slate-soft;
-                        border-width: r.state == "working" ? 1.5px : 0px;
-                        border-color: Theme.label-2;
-                    }
-
-                    if r.more: Text {
-                        x: root.text-x;
-                        y: (parent.height - self.height) / 2;
-                        text: r.text;
-                        font-size: Theme.meta;
-                        color: Theme.label-2;
-                    }
-
-                    // The name, where it runs (which gives way first, to a stub)
-                    // and its own time at the right.
-                    if !r.more: words := Rectangle {
-                        property <length> left: r.child ? root.text-x + 14px : root.text-x;
-                        property <length> avail: self.width - self.left - Theme.sp-4 - Theme.sp-3 - 5px;
-                        property <length> host-want: r.place == "" ? 0px : host-text.preferred-width;
-                        property <length> host-w: min(self.host-want, max(min(64px, self.host-want), self.avail - name-text.preferred-width - status-text.preferred-width));
-
-                        width: parent.width;
-                        height: parent.height;
-
-                        HorizontalLayout {
-                            padding-left: words.left;
-                            padding-right: Theme.sp-4;
-                            spacing: 5px;
-
-                            name-text := Text {
-                                width: max(0px, min(self.preferred-width, words.avail - words.host-w - status-text.preferred-width));
-                                text: r.name;
-                                font-size: Theme.caption;
-                                color: Theme.label;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            host-text := Text {
-                                width: words.host-w;
-                                visible: r.place != "";
-                                text: root.sep + r.place;
-                                font-size: Theme.meta;
-                                color: Theme.label-2;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            Rectangle {
-                                horizontal-stretch: 1;
-                            }
-
-                            status-text := Text {
-                                text: r.text;
-                                font-size: Theme.meta;
-                                font-weight: r.state == "needs-you" ? 600 : 400;
-                                color: r.state == "needs-you" ? Theme.label : Theme.label-2;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
+            if root.foot != "": Text {
+                x: root.text-x;
+                y: root.card-height - Theme.sp-2 - root.row-h;
+                width: parent.width - root.text-x - root.pad;
+                height: root.row-h;
+                text: root.foot;
+                font-size: Theme.t-caption;
+                color: Theme.label-2;
+                vertical-alignment: center;
+                overflow: elide;
             }
         }
     }

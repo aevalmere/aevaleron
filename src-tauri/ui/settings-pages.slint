@@ -1,10 +1,10 @@
 // Settings' Answers, Tasks, Privacy, Shortcuts and General pages
-// (settings.html #pg-answers, #pg-agent, #pg-privacy, #pg-shortcuts,
-// #pg-general; the private apps section was private-apps-settings.js).
+// (lane L7). A row's switch or value sits on its face; a row that opens
+// holds only the extras, and builds them only while it is open.
 
-import { Theme, Button } from "theme.slint";
+import { Theme } from "theme.slint";
 import { SettingsState } from "settings-state.slint";
-import { PageTitle, Group, Note, SwitchRow, ChoiceOption, ChoiceList, Slider, Progress, TextField, TextButton, Key, Disclosure, StaticRow, ActionRow } from "settings-widgets.slint";
+import { PageTitle, SectionTitle, Group, Note, RowNote, Switch, SwitchRow, ChoiceList, Slider, StopSlider, Progress, TextField, TextButton, Button, KeyCap, Disclosure, StaticRow, FaceRow, StackRow, ActionRow } from "settings-widgets.slint";
 
 export component AnswersPage inherits VerticalLayout {
     spacing: Theme.sp-3;
@@ -12,79 +12,96 @@ export component AnswersPage inherits VerticalLayout {
         text: "Answers";
     }
     Group {
-        Disclosure {
+        skill-row := Disclosure {
             rid: "sec-skill";
             title: "Answer style";
             summary: SettingsState.skill-summary;
-            ChoiceList {
-                group: "skill";
-                choices: SettingsState.skills;
-            }
-            HorizontalLayout {
+            if skill-row.alive: VerticalLayout {
                 spacing: Theme.sp-3;
-                Button {
-                    text: "Open styles folder";
-                    clicked => {
-                        SettingsState.act("open-skills", "");
+                ChoiceList {
+                    group: "skill";
+                    choices: SettingsState.skills;
+                }
+                HorizontalLayout {
+                    spacing: Theme.sp-3;
+                    Button {
+                        text: "Open styles folder";
+                        clicked => {
+                            SettingsState.act("open-skills", "");
+                        }
+                    }
+                    Note {
+                        text: "To make your own style, add a text file ending in .md that says how to answer.";
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
                     }
                 }
-                Note {
-                    text: "Add a .md file to make your own style.";
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
+                if SettingsState.skills-status != "": Note {
+                    text: SettingsState.skills-status;
                 }
-            }
-            if SettingsState.skills-status != "": Note {
-                text: SettingsState.skills-status;
             }
         }
     }
 }
 
+// Tasks: what Aevaleron does for you on screen ("Do a task"). The page is
+// named as the bar, the tray and the shortcuts name it.
 export component TasksPage inherits VerticalLayout {
     spacing: Theme.sp-3;
     PageTitle {
         text: "Tasks";
+        lede: "When you ask Aevaleron to do a task, it clicks and types for you. Esc, the Stop button or the tray stops it; moving the mouse pauses it.";
     }
     Group {
-        Disclosure {
+        ask-row := Disclosure {
             rid: "sec-agent";
-            title: "Permissions";
+            title: "Ask before acting";
             summary: SettingsState.agent-summary;
-            ChoiceOption {
-                name: "Automatic";
-                checked: SettingsState.permission == "auto";
-                clicked => {
-                    SettingsState.act("permission", "auto");
+            if ask-row.alive: VerticalLayout {
+                spacing: Theme.sp-3;
+                ChoiceList {
+                    group: "permission";
+                    choices: [
+                        { id: "auto", name: "Let a safety check decide", note: "It runs a risky step that is clearly part of what you asked, blocks one that works against you, and asks you when it is not sure. Money, passwords, sign-ins, installs and command lines always ask you.", checked: SettingsState.permission == "auto", enabled: true },
+                        { id: "risky", name: "Ask before risky steps", note: "Anything that could send, delete, buy or run something waits for you to allow it.", checked: SettingsState.permission == "risky", enabled: true },
+                        { id: "every", name: "Ask before every step", note: "Every click and every key waits for you to allow it.", checked: SettingsState.permission == "every", enabled: true },
+                    ];
+                }
+                if SettingsState.revoke-shown: HorizontalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Ask me again before the first task";
+                        clicked => {
+                            SettingsState.act("agent-revoke", "");
+                        }
+                    }
                 }
             }
-            ChoiceOption {
-                name: "Ask for risky steps";
-                checked: SettingsState.permission == "risky";
-                clicked => {
-                    SettingsState.act("permission", "risky");
-                }
+        }
+        if SettingsState.agent-status != "": RowNote {
+            text: SettingsState.agent-status;
+        }
+        SwitchRow {
+            text: "Take a screenshot when an app's text cannot be read directly";
+            says: "Screenshots are never saved.";
+            checked: SettingsState.shots;
+            toggled(v) => {
+                SettingsState.toggle("screenshots", v);
             }
-            ChoiceOption {
-                name: "Ask before every action";
-                checked: SettingsState.permission == "every";
-                clicked => {
-                    SettingsState.act("permission", "every");
-                }
+        }
+        SwitchRow {
+            text: "Put the mouse back after it clicks";
+            checked: SettingsState.cursor;
+            toggled(v) => {
+                SettingsState.toggle("returnCursor", v);
             }
-            Note {
-                text: SettingsState.permission-note;
-            }
+        }
+        StackRow {
+            title: "Most steps for one task";
             HorizontalLayout {
                 spacing: Theme.sp-3;
-                padding-left: Theme.sp-3;
-                Text {
-                    text: "Most steps for one task";
-                    font-size: Theme.row;
-                    color: Theme.label;
-                    vertical-alignment: center;
-                }
                 Slider {
+                    label: "Most steps for one task";
                     horizontal-stretch: 1;
                     minimum: 10;
                     maximum: 50;
@@ -106,35 +123,6 @@ export component TasksPage inherits VerticalLayout {
                     horizontal-alignment: right;
                 }
             }
-            SwitchRow {
-                text: "Let it look at screenshots when the app shares too little";
-                checked: SettingsState.shots;
-                toggled(v) => {
-                    SettingsState.toggle("screenshots", v);
-                }
-            }
-            SwitchRow {
-                text: "Put the mouse back after it clicks";
-                checked: SettingsState.cursor;
-                toggled(v) => {
-                    SettingsState.toggle("returnCursor", v);
-                }
-            }
-            Note {
-                text: "Esc, the Stop button or the tray stops it; moving the mouse pauses it. Screenshots are never saved.";
-            }
-            if SettingsState.revoke-shown: HorizontalLayout {
-                alignment: start;
-                Button {
-                    text: "Revoke permission";
-                    clicked => {
-                        SettingsState.act("agent-revoke", "");
-                    }
-                }
-            }
-            if SettingsState.agent-status != "": Note {
-                text: SettingsState.agent-status;
-            }
         }
     }
 }
@@ -148,6 +136,7 @@ component PrivateAdd inherits HorizontalLayout {
     }
     spacing: Theme.sp-2;
     name := TextField {
+        label: "Add an app by the name of its program";
         placeholder: "notepad.exe";
         accepted(t) => {
             SettingsState.text-accept("private-name", t);
@@ -171,127 +160,134 @@ export component PrivacyPage inherits VerticalLayout {
             title: "Who sees your screen";
             note: SettingsState.recipients;
         }
-        Disclosure {
+        history-row := Disclosure {
             rid: "sec-history";
-            title: "History";
+            title: "Keep past conversations";
             summary: SettingsState.history-summary;
-            SwitchRow {
-                text: "Keep past conversations so you can find an answer again";
-                checked: SettingsState.save-history;
-                toggled(v) => {
-                    SettingsState.toggle("save-history", v);
+            has-switch: true;
+            checked: SettingsState.save-history;
+            toggled(v) => {
+                SettingsState.toggle("save-history", v);
+            }
+            if history-row.alive: VerticalLayout {
+                spacing: Theme.sp-3;
+                Note {
+                    text: "Kept so you can find an answer again. Text only, on this PC. Screenshots are never written to disk.";
                 }
-            }
-            Note {
-                text: "Text only, on this machine. Screenshots are never written to disk.";
-            }
-            if SettingsState.history-confirm == "": HorizontalLayout {
-                spacing: Theme.sp-2;
-                alignment: start;
-                Button {
-                    text: "Open history";
-                    clicked => {
-                        SettingsState.act("open-history", "");
+                if SettingsState.history-confirm == "": HorizontalLayout {
+                    spacing: Theme.sp-2;
+                    alignment: start;
+                    Button {
+                        text: "Open history";
+                        clicked => {
+                            SettingsState.act("open-history", "");
+                        }
+                    }
+                    if SettingsState.clear-shown: Button {
+                        text: "Delete all";
+                        danger: true;
+                        clicked => {
+                            SettingsState.act("clear-history", "");
+                        }
                     }
                 }
-                if SettingsState.clear-shown: Button {
-                    text: "Delete all";
-                    danger: true;
-                    clicked => {
-                        SettingsState.act("clear-history", "");
+                if SettingsState.history-confirm != "": HorizontalLayout {
+                    spacing: Theme.sp-2;
+                    Text {
+                        text: SettingsState.history-confirm;
+                        font-size: Theme.row;
+                        color: Theme.label;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    Button {
+                        text: "Delete";
+                        danger: true;
+                        clicked => {
+                            SettingsState.act("history-confirm", "yes");
+                        }
+                    }
+                    Button {
+                        text: "Keep";
+                        clicked => {
+                            SettingsState.act("history-confirm", "no");
+                        }
                     }
                 }
-            }
-            if SettingsState.history-confirm != "": HorizontalLayout {
-                spacing: Theme.sp-2;
-                Text {
-                    text: SettingsState.history-confirm;
-                    font-size: Theme.row;
-                    color: Theme.label;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    wrap: word-wrap;
+                if SettingsState.history-status != "": Note {
+                    text: SettingsState.history-status;
                 }
-                Button {
-                    text: "Delete";
-                    danger: true;
-                    clicked => {
-                        SettingsState.act("history-confirm", "yes");
-                    }
-                }
-                Button {
-                    text: "Keep";
-                    clicked => {
-                        SettingsState.act("history-confirm", "no");
-                    }
-                }
-            }
-            if SettingsState.history-status != "": Note {
-                text: SettingsState.history-status;
             }
         }
-        Disclosure {
+        private-row := Disclosure {
             rid: "sec-private";
             title: "Private apps";
             summary: SettingsState.private-summary;
-            Note {
-                text: "While one of these apps is in front, Aevaleron takes no screenshot, reads no text from the screen and runs no task step on it. A question you type is still answered, without the screen.";
-            }
-            for a in SettingsState.private-apps: HorizontalLayout {
+            if private-row.alive: VerticalLayout {
                 spacing: Theme.sp-3;
-                padding-left: Theme.sp-3;
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    Text {
-                        text: a.name;
-                        font-size: Theme.row;
-                        color: Theme.label;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: a.exe;
-                        font-size: Theme.meta;
-                        font-family: Theme.mono;
-                        color: Theme.label-3;
-                        overflow: elide;
-                    }
-                }
-                TextButton {
-                    text: "Remove";
-                    danger: true;
-                    clicked => {
-                        SettingsState.act("private-remove", a.exe);
-                    }
-                }
-            }
-            if SettingsState.private-apps.length == 0: Note {
-                text: "No apps are on the list, so Aevaleron reads whichever app is in front.";
-            }
-            Text {
-                text: "Add an app by the name of its program";
-                font-size: Theme.caption;
-                color: Theme.label-2;
-            }
-            PrivateAdd { }
-            HorizontalLayout {
-                spacing: Theme.sp-3;
-                Button {
-                    text: "Add the app that was in front";
-                    enabled: SettingsState.front-enabled;
-                    clicked => {
-                        SettingsState.act("private-front", "");
-                    }
-                }
                 Note {
-                    text: SettingsState.front-note;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
+                    text: "While one of these apps is in front, Aevaleron takes no screenshot, reads no text from the screen and runs no task step on it. A question you type is still answered, without the screen.";
                 }
-            }
-            if SettingsState.private-status != "": Note {
-                text: SettingsState.private-status;
-                tone: SettingsState.private-error ? "danger" : "";
+                for a in SettingsState.private-apps: HorizontalLayout {
+                    spacing: Theme.sp-3;
+                    min-height: 44px * Theme.text-scale;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: a.name;
+                            font-size: Theme.row;
+                            color: Theme.label;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: a.exe;
+                            font-size: Theme.meta;
+                            font-family: Theme.mono;
+                            color: Theme.label-3;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        TextButton {
+                            text: "Remove";
+                            danger: true;
+                            clicked => {
+                                SettingsState.act("private-remove", a.exe);
+                            }
+                        }
+                    }
+                }
+                if SettingsState.private-apps.length == 0: Note {
+                    text: "No apps are on the list, so Aevaleron reads whichever app is in front.";
+                }
+                Text {
+                    text: "Add an app by the name of its program";
+                    font-size: Theme.meta;
+                    color: Theme.label-2;
+                }
+                PrivateAdd { }
+                HorizontalLayout {
+                    spacing: Theme.sp-3;
+                    Button {
+                        text: "Add the app that was in front";
+                        enabled: SettingsState.front-enabled;
+                        clicked => {
+                            SettingsState.act("private-front", "");
+                        }
+                    }
+                    Note {
+                        text: SettingsState.front-note;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+                if SettingsState.private-status != "": Note {
+                    text: SettingsState.private-status;
+                    tone: SettingsState.private-error ? "danger" : "";
+                }
             }
         }
         StaticRow {
@@ -307,8 +303,8 @@ component LocalKey inherits HorizontalLayout {
     in property <[string]> keys;
     padding-left: Theme.sp-3;
     padding-right: Theme.sp-3;
-    spacing: Theme.sp-3;
-    min-height: 40px * Theme.text-scale;
+    spacing: Theme.sp-2;
+    min-height: 44px * Theme.text-scale;
     Text {
         text: root.text;
         font-size: Theme.row;
@@ -319,7 +315,7 @@ component LocalKey inherits HorizontalLayout {
     }
     for k in root.keys: VerticalLayout {
         alignment: center;
-        Key {
+        KeyCap {
             text: k;
         }
     }
@@ -329,94 +325,79 @@ export component ShortcutsPage inherits VerticalLayout {
     spacing: Theme.sp-3;
     PageTitle {
         text: "Shortcuts";
+        lede: "These work from any app.";
     }
     Group {
-        Disclosure {
-            rid: "sec-shortcuts";
-            title: "Keyboard";
-            summary: SettingsState.shortcut-summary;
-            for s in SettingsState.shortcuts: VerticalLayout {
-                spacing: 2px;
-                HorizontalLayout {
-                    spacing: Theme.sp-3;
-                    padding-left: Theme.sp-3;
-                    min-height: 44px * Theme.text-scale;
-                    Text {
-                        text: s.label;
-                        font-size: Theme.row;
-                        color: Theme.label;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
+        for s in SettingsState.shortcuts: VerticalLayout {
+            FaceRow {
+                title: s.label;
+                note: s.warn;
+                note-danger: true;
+                VerticalLayout {
+                    alignment: center;
+                    KeyCap {
+                        text: s.current;
+                        empty: s.empty;
+                        live: s.capturing;
                     }
-                    VerticalLayout {
-                        alignment: center;
-                        Key {
-                            text: s.current;
-                            empty: s.empty;
-                            live: s.capturing;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: s.capturing ? "Cancel" : "Change";
-                            clicked => {
-                                SettingsState.act("shortcut", s.action);
-                            }
-                        }
-                    }
-                }
-                if s.warn != "": Note {
-                    text: s.warn;
-                    tone: "warn";
-                }
-            }
-            HorizontalLayout {
-                spacing: Theme.sp-3;
-                padding-left: Theme.sp-3;
-                min-height: 44px * Theme.text-scale;
-                Text {
-                    text: "Clear the bar, close it, stop a task";
-                    font-size: Theme.row;
-                    color: Theme.label;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
                 }
                 VerticalLayout {
                     alignment: center;
-                    Key {
-                        text: "Esc";
-                    }
-                }
-                Text {
-                    text: "Fixed";
-                    font-size: Theme.caption;
-                    color: Theme.label-3;
-                    vertical-alignment: center;
-                }
-            }
-            if SettingsState.shortcut-error != "": Note {
-                text: SettingsState.shortcut-error;
-                tone: "danger";
-            }
-            if SettingsState.free.length > 0: HorizontalLayout {
-                spacing: Theme.sp-2;
-                alignment: start;
-                Text {
-                    text: "Free now:";
-                    font-size: Theme.caption;
-                    color: Theme.label-2;
-                    vertical-alignment: center;
-                }
-                for f in SettingsState.free: Button {
-                    text: f;
-                    clicked => {
-                        SettingsState.act("free", f);
+                    Button {
+                        text: s.capturing ? "Cancel" : "Change";
+                        clicked => {
+                            SettingsState.act("shortcut", s.action);
+                        }
                     }
                 }
             }
-            HorizontalLayout {
-                alignment: start;
+        }
+        FaceRow {
+            title: "Clear the bar, close it, stop a task";
+            VerticalLayout {
+                alignment: center;
+                KeyCap {
+                    text: "Esc";
+                }
+            }
+            Text {
+                text: "Fixed";
+                font-size: Theme.meta;
+                color: Theme.label-3;
+                vertical-alignment: center;
+            }
+        }
+        if SettingsState.shortcut-error != "": RowNote {
+            text: SettingsState.shortcut-error;
+            tone: "danger";
+        }
+        // Shown while a shortcut is being changed: what a click would set.
+        // It has a gap over it and under it, so it does not sit on the Esc
+        // row above.
+        if SettingsState.free.length > 0: HorizontalLayout {
+            padding-left: Theme.sp-3;
+            padding-right: Theme.sp-3;
+            padding-top: Theme.sp-3;
+            padding-bottom: Theme.sp-3;
+            spacing: Theme.sp-2;
+            alignment: start;
+            Text {
+                text: "Unused shortcuts you can pick:";
+                font-size: Theme.meta;
+                color: Theme.label-2;
+                vertical-alignment: center;
+            }
+            for f in SettingsState.free: Button {
+                text: f;
+                clicked => {
+                    SettingsState.act("free", f);
+                }
+            }
+        }
+        FaceRow {
+            title: "Back to the shortcuts Aevaleron came with";
+            VerticalLayout {
+                alignment: center;
                 Button {
                     text: "Reset shortcuts";
                     clicked => {
@@ -426,11 +407,8 @@ export component ShortcutsPage inherits VerticalLayout {
             }
         }
     }
-    Text {
+    SectionTitle {
         text: "In Aevaleron windows";
-        font-size: Theme.title;
-        font-weight: 600;
-        color: Theme.label;
     }
     Group {
         LocalKey { text: "New conversation"; keys: ["Ctrl+N"]; }
@@ -447,6 +425,7 @@ export component ShortcutsPage inherits VerticalLayout {
         LocalKey { text: "Settings, History"; keys: ["Ctrl+,", "Ctrl+H"]; }
         LocalKey { text: "Bigger, smaller, usual text"; keys: ["Ctrl+=", "Ctrl+-", "Ctrl+0"]; }
         LocalKey { text: "Move, size or maximize the window"; keys: ["Alt+Space"]; }
+        LocalKey { text: "Scroll Settings by a screen, or to an end"; keys: ["PgUp", "PgDn", "Ctrl+Home", "Ctrl+End"]; }
         LocalKey { text: "This list, from any Settings page"; keys: ["F1"]; }
     }
 }
@@ -456,21 +435,32 @@ export component GeneralPage inherits VerticalLayout {
     PageTitle {
         text: "General";
     }
+    SectionTitle {
+        text: "Appearance";
+    }
     Group {
-        Disclosure {
-            rid: "sec-text-size";
+        StackRow {
+            title: "Glass";
+            note: SettingsState.glass-note;
+            StopSlider {
+                label: "Glass";
+                value: SettingsState.glass;
+                stops: ["None", "Frosted", "Soft", "Liquid", "Very liquid"];
+                moved(v) => {
+                    SettingsState.slide("glass", v, false);
+                }
+                released(v) => {
+                    SettingsState.slide("glass", v, true);
+                }
+            }
+        }
+        StackRow {
             title: "Text size";
-            summary: round(SettingsState.text-pct) + "%";
+            note: SettingsState.text-note;
             HorizontalLayout {
                 spacing: Theme.sp-3;
-                padding-left: Theme.sp-3;
-                Text {
-                    text: "Size";
-                    font-size: Theme.row;
-                    color: Theme.label;
-                    vertical-alignment: center;
-                }
                 Slider {
+                    label: "Text size";
                     horizontal-stretch: 1;
                     minimum: 100;
                     maximum: 200;
@@ -492,79 +482,6 @@ export component GeneralPage inherits VerticalLayout {
                     horizontal-alignment: right;
                 }
             }
-            Note {
-                text: SettingsState.text-note;
-            }
-        }
-        Disclosure {
-            rid: "sec-startup";
-            title: "Launch at login";
-            summary: SettingsState.startup-summary;
-            SwitchRow {
-                text: "Start Aevaleron when I sign in to Windows";
-                checked: SettingsState.launch;
-                toggled(v) => {
-                    SettingsState.toggle("launch-at-login", v);
-                }
-            }
-            if SettingsState.startup-note != "": Note {
-                text: SettingsState.startup-note;
-            }
-        }
-        Disclosure {
-            rid: "sec-button";
-            title: "Button on screen";
-            summary: SettingsState.button-summary;
-            SwitchRow {
-                text: "Keep a small round button on screen that opens the bar";
-                checked: SettingsState.show-button;
-                toggled(v) => {
-                    SettingsState.toggle("show-button", v);
-                }
-            }
-            Note {
-                text: SettingsState.button-note;
-            }
-        }
-        Disclosure {
-            rid: "sec-about";
-            title: "Updates";
-            summary: SettingsState.about-summary;
-            Note {
-                text: SettingsState.update-line;
-                font-size: Theme.row;
-                color: Theme.label-2;
-            }
-            if SettingsState.update-progress-shown: Progress {
-                value: SettingsState.update-progress;
-            }
-            if SettingsState.update-notes != "": Note {
-                text: SettingsState.update-notes;
-            }
-            HorizontalLayout {
-                spacing: Theme.sp-2;
-                alignment: start;
-                if SettingsState.restart-shown: Button {
-                    text: "Restart now";
-                    prominent: true;
-                    clicked => {
-                        SettingsState.act("update-restart", "");
-                    }
-                }
-                if SettingsState.check-shown: Button {
-                    text: "Check for updates";
-                    enabled: SettingsState.check-enabled;
-                    clicked => {
-                        SettingsState.act("update-check", "");
-                    }
-                }
-                if SettingsState.release-url != "": TextButton {
-                    text: SettingsState.release-label;
-                    clicked => {
-                        SettingsState.act("open-url", SettingsState.release-url);
-                    }
-                }
-            }
         }
         ActionRow {
             title: "Bar position";
@@ -574,51 +491,94 @@ export component GeneralPage inherits VerticalLayout {
                 SettingsState.act("edit-position", "");
             }
         }
+    }
+    SectionTitle {
+        text: "Start and stay";
+    }
+    Group {
+        SwitchRow {
+            text: "Start Aevaleron when I sign in to Windows";
+            says: SettingsState.startup-note;
+            checked: SettingsState.launch;
+            toggled(v) => {
+                SettingsState.toggle("launch-at-login", v);
+            }
+        }
+        SwitchRow {
+            text: "Keep a small round button on screen that opens the bar";
+            says: SettingsState.button-note;
+            checked: SettingsState.show-button;
+            toggled(v) => {
+                SettingsState.toggle("show-button", v);
+            }
+        }
         ActionRow {
             title: "Tour";
-            summary: "4 steps";
+            summary: SettingsState.tour-summary;
             button: "Replay";
             clicked => {
                 SettingsState.act("replay-tour", "");
             }
         }
-        // Slint's royalty-free licence asks for this attribution in About.
-        VerticalLayout {
-            padding-left: Theme.sp-3;
-            padding-right: Theme.sp-3;
-            padding-top: Theme.sp-3;
-            padding-bottom: Theme.sp-3;
-            spacing: Theme.sp-1;
-            HorizontalLayout {
+    }
+    SectionTitle {
+        text: "About";
+    }
+    Group {
+        about-row := Disclosure {
+            rid: "sec-about";
+            title: "Updates";
+            summary: SettingsState.about-summary;
+            if about-row.alive: VerticalLayout {
                 spacing: Theme.sp-3;
-                Text {
-                    text: "About";
-                    font-size: Theme.row;
-                    font-weight: 600;
-                    color: Theme.label;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: "Aevaleron " + SettingsState.version;
-                    horizontal-stretch: 1;
-                    horizontal-alignment: right;
+                Note {
+                    text: SettingsState.update-line;
                     font-size: Theme.row;
                     color: Theme.label-2;
-                    vertical-alignment: center;
+                }
+                if SettingsState.update-progress-shown: Progress {
+                    value: SettingsState.update-progress;
+                }
+                if SettingsState.update-notes != "": Note {
+                    text: SettingsState.update-notes;
+                }
+                HorizontalLayout {
+                    spacing: Theme.sp-2;
+                    alignment: start;
+                    if SettingsState.restart-shown: Button {
+                        text: "Restart now";
+                        prominent: true;
+                        clicked => {
+                            SettingsState.act("update-restart", "");
+                        }
+                    }
+                    if SettingsState.check-shown: Button {
+                        text: "Check for updates";
+                        enabled: SettingsState.check-enabled;
+                        clicked => {
+                            SettingsState.act("update-check", "");
+                        }
+                    }
+                    if SettingsState.release-url != "": TextButton {
+                        text: SettingsState.release-label;
+                        clicked => {
+                            SettingsState.act("open-url", SettingsState.release-url);
+                        }
+                    }
                 }
             }
-            HorizontalLayout {
-                spacing: Theme.sp-2;
-                alignment: start;
+        }
+        // Slint's royalty-free licence asks for this attribution in About.
+        FaceRow {
+            title: "Aevaleron " + SettingsState.version;
+            note: "Made with Slint, under the Slint Royalty-free License 2.0.";
+            VerticalLayout {
+                alignment: center;
                 TextButton {
                     text: "Made with Slint";
                     clicked => {
                         SettingsState.act("open-url", "https://slint.dev");
                     }
-                }
-                Note {
-                    text: "Slint Royalty-free License 2.0";
-                    vertical-alignment: center;
                 }
             }
         }

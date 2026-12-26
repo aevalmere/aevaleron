@@ -20,8 +20,8 @@ export struct SetProvRow {
     pos: int,
     sub: string,
     mono: bool,
+    // The state in a word, and "danger" when it is a problem.
     word: string,
-    icon: string,
     tone: string,
     is-default: bool,
     msg: string,
@@ -42,6 +42,9 @@ export struct SetProvRow {
     can-up: bool,
     can-down: bool,
     show-first: bool,
+    // In the Connect list (OpenRouter, and any with a key); the others
+    // wait under Advanced.
+    main: bool,
 }
 
 // A choice in a radio group, a segment, or a skill.
@@ -71,16 +74,20 @@ export struct SetComboView {
 }
 
 // A command-line tool that can answer (Claude Code, Codex, Gemini CLI):
-// `status` is the line under its name, `path` the program found, `how`
-// how to get it while it is not installed. The path field takes
-// field-text whenever epoch changes.
+// `word` is its state ("On", "Off", "Not installed"; `tone` "danger"
+// when it is a problem), `detail` what was found, `first` that answers
+// come from it now, `path` the program found, `how` how to get it while
+// it is not installed. The path field takes field-text whenever epoch
+// changes.
 export struct SetCliRow {
     id: string,
     name: string,
     installed: bool,
     enabled: bool,
-    status: string,
-    status-danger: bool,
+    word: string,
+    tone: string,
+    detail: string,
+    first: bool,
     path: string,
     how: string,
     show-first: bool,
@@ -128,6 +135,9 @@ export struct SetShortcutRow {
 }
 
 export global SettingsState {
+    // How tall the scrolling column's view is (settings.slint sets it): a
+    // list that opens in the page is never taller than what can show.
+    in-out property <length> view-height: 10000px;
     // The one open row, and the one open picker, by id.
     in-out property <string> open-row;
     in-out property <string> combo-open;
@@ -150,9 +160,14 @@ export global SettingsState {
     in property <bool> cli-picker-shown: false;
     in property <[SetCliRow]> clis;
     in property <bool> cli-checking;
+    // At least one of the command-line tools is installed and listed.
+    in property <bool> cli-found;
     in property <[SetRoleRow]> roles;
-    // The job whose list is open, "" for none.
-    in-out property <string> role-open;
+    // Every key provider sits in one list, so a drag knows where it lands.
+    in property <bool> prov-one-list;
+    // Advanced, under the Connect list, is open.
+    in-out property <bool> prov-advanced;
+    in property <string> advanced-summary;
 
     // Models.
     in property <string> models-mode: "auto";
@@ -196,7 +211,7 @@ export global SettingsState {
     in property <string> wake-word: "Aevaleron";
     in property <int> wake-epoch;
     in property <[SetChoice]> engines;
-    in property <string> engine-summary: "Whisper base";
+    in property <string> engine-summary: "Standard";
     in property <bool> download-shown;
     in property <bool> progress-shown;
     in property <float> progress;
@@ -212,31 +227,90 @@ export global SettingsState {
     in property <string> cleanup-note;
     in property <string> last-timing;
 
-    // Agents (watching coding agents).
+    // Coding agents (watching them, keeping the PC awake, notifications).
     in property <bool> watch;
+    // What is going on now: "2 agents working. Keeping this PC awake."
+    in property <string> watch-live;
     in property <[SetToggle]> watch-agents;
     in property <string> watch-status;
     in property <bool> watch-status-error;
+    in property <string> watch-summary: "Off";
     in property <bool> chats;
     in property <string> chats-status;
+    in property <bool> freebuff: true;
+    // Watched apps: id is the program's name, name its label.
+    in property <bool> watch-apps-on: true;
+    in property <[SetToggle]> watch-apps;
+    in property <string> apps-summary;
+    // The app picker: open, its rows (checked: watched already), the row
+    // the arrows are on. The search field empties when epoch changes.
+    in property <bool> picker-open;
+    in property <[SetComboRow]> picker-rows;
+    in property <int> picker-mark: -1;
+    in property <length> picker-scroll;
+    in property <bool> picker-loading;
+    in property <int> picker-epoch;
     in property <bool> keep-awake: true;
     in property <bool> display-on;
     in property <bool> lid-awake;
     in property <bool> has-lid;
     in property <string> awake-note;
-    in property <string> watch-summary: "Off";
     in property <string> awake-summary: "On";
+    // Keep awake now: the lengths offered, and what holds the PC awake
+    // (id is the hold's key).
+    in property <[SetChoice]> hold-lengths;
+    in property <[SetToggle]> holds;
+    in property <string> hold-summary: "Off";
+    in property <string> hold-status;
+    in property <bool> hold-status-error;
+    // A sleep, restart or shutdown that is counting down.
+    in property <string> countdown-line;
+    // What coding agents may do.
+    in property <bool> agent-awake: true;
+    in property <bool> agent-sleep: true;
+    in property <bool> agent-power;
+    in property <bool> agent-power-away;
+    in property <bool> agent-guide: true;
+    in property <string> may-summary;
+    // Notifications.
+    in property <[SetChoice]> notify-modes;
+    in property <string> notify-note;
+    in property <bool> notify-any: true;
+    in property <[SetChoice]> min-turns;
+    in property <bool> notify-away;
+    in property <bool> remind;
+    in property <[SetChoice]> remind-afters;
     in property <string> cards-summary;
     in property <bool> notify-done;
     in property <bool> notify-bg-done;
     in property <bool> notify-needs;
     in property <bool> notify-bg-needs;
-    in property <bool> sound;
+    in property <[SetChoice]> card-times;
     in property <bool> expand-hover;
     in property <bool> alt-tab;
     in property <bool> show-children;
-    in property <int> card-time: 1;
     in property <bool> test-enabled: true;
+    // Sound.
+    in property <bool> sound;
+    in property <[SetChoice]> sound-styles;
+    in property <[SetChoice]> volumes;
+    in property <string> sound-summary;
+    // Time worked: name is who, exe the times.
+    in property <string> time-today;
+    in property <string> time-total;
+    in property <[SetAppRow]> time-rows;
+    in property <bool> time-confirm;
+    // Replace Aevalsistant: shown while it is on this PC or was replaced;
+    // the steps' results (on: done, error: failed, note: what happened).
+    in property <bool> takeover-shown;
+    in property <string> takeover-line;
+    // Before the takeover: what the button does, a sentence each, the
+    // last one leading into the files it changes, listed one by one.
+    in property <[string]> takeover-does;
+    in property <[string]> takeover-files;
+    in property <string> takeover-button;
+    in property <bool> takeover-busy;
+    in property <[SetToggle]> takeover-steps;
 
     // Privacy.
     in property <string> recipients;
@@ -261,7 +335,14 @@ export global SettingsState {
     in property <string> shortcut-error;
     in property <[string]> free;
 
-    // General.
+    // General. glass is the liquid amount, 0 to 1; glass-note says why
+    // the glass is solid when it is.
+    in property <float> glass: 0.75;
+    in property <string> glass-name: "Liquid";
+    in property <string> glass-note;
+    in property <string> tour-summary: "3 steps";
+    // Quit was pressed while agents work: the question to answer first.
+    in property <string> quit-ask;
     in property <float> text-pct: 100;
     in property <string> text-note: "Starts from your Windows text size.";
     in property <bool> launch;
@@ -299,9 +380,11 @@ export global SettingsState {
     callback prov-move(string, int);
     // `cli-act(tool, act, field)`: "test", "first", "path" (Save beside
     // the path field, with what it holds) or "check" (Check again);
-    // `cli-toggle(tool, on)`; `role-pick(job, provider)`, "" for
-    // Automatic.
+    // `cli-toggle(tool, on)`. A job's provider is a picker, `role-<job>`.
     callback cli-act(string, string, string);
     callback cli-toggle(string, bool);
-    callback role-pick(string, string);
+    // What a field holds as it is typed in: "combo-filter", "app-search".
+    callback text-edited(string, string);
+    // A control took the keyboard: its place in the window, to scroll to.
+    callback reveal(length, length);
 }

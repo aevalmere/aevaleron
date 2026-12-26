@@ -1,10 +1,15 @@
 // The dictation pill (renderer/voice-pill.html): one solid capsule at the
 // bottom centre that says what dictation is doing. Listening shows the live
 // level as a waveform in the accent; writing, the waveform settles and
-// breathes; an error says why in two lines at most. The window is
-// see-through and never takes the mouse: nothing here is clickable.
+// breathes; an error says why: a short one on one line, a longer one wrapped
+// a step smaller (the blocked microphone takes three lines), and the capsule
+// grows upward to hold all of it. Its width and room grow with the text size
+// (voice/pill.rs place_on). The window is
+// see-through, a margin larger than the capsule so its shadow has room, and
+// never takes the mouse: nothing here is clickable.
 
-import { Theme } from "theme.slint";
+import { Theme, Motion } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 
 export component VoicePillWindow inherits Window {
     background: transparent;
@@ -18,25 +23,60 @@ export component VoicePillWindow inherits Window {
     in property <[float]> levels;
 
     property <bool> settled: state == "working" || state == "cleaning" || state == "preparing";
+    // The room round the capsule for its shadow (voice/pill.rs SHADOW).
+    out property <length> margin: 24px;
+
     property <color> wave-color: state == "error" ? Theme.danger : settled || state == "done" ? Theme.label-2 : Theme.accent-text;
 
-    capsule := Rectangle {
+    // The capsule while it says one line, and the most words it has room
+    // for across.
+    property <length> usual: 44px * Theme.text-scale;
+    property <length> words-room: root.width - 2 * root.margin - 2 * Theme.sp-4;
+    // An error at the usual size, on one line: how wide it would be. Too
+    // wide for the capsule at its widest, it wraps a step smaller, and the
+    // capsule grows upward to hold every line with 12 px over and under
+    // (the window keeps that room: voice/pill.rs TALLEST). A sentence that
+    // says what to do next is never cut to its middle line.
+    err-probe := Text {
+        visible: false;
+        text: root.say;
+        font-size: Theme.t-small;
+    }
+    property <bool> tight: root.state == "error" && err-probe.preferred-width > root.words-room;
+    err-wrapped := Text {
+        visible: false;
+        width: root.words-room;
+        text: root.say;
+        font-size: Theme.t-caption;
+        wrap: word-wrap;
+    }
+    property <length> tall: max(root.usual, min(root.height - 2 * root.margin, err-wrapped.preferred-height + 2 * Theme.sp-3));
+    // Idle, it waits a little lower and rises into place.
+    property <length> drop: root.state == "idle" ? Theme.rise : 0px;
+    animate drop { duration: Theme.morph; easing: Motion.ease-out; }
+
+    // Glass (slot 0), thin: the plate is the capsule's fill.
+    capsule := GlassSurface {
+        slot: 0;
+        on: root.state != "idle";
         x: (root.width - self.width) / 2;
-        y: Theme.sp-1 + (root.state == "idle" ? 6px : 0px);
-        width: min(root.width - 2 * Theme.sp-1, row.preferred-width);
-        height: root.height - 2 * Theme.sp-1;
-        border-radius: self.height / 2;
-        background: Theme.raised;
+        // It keeps to the bottom of the window, so its lower edge stays
+        // where it was however tall an error makes it.
+        y: root.height - root.margin - self.height + root.drop;
+        width: min(root.width - 2 * root.margin, row.preferred-width);
+        height: root.tight ? root.tall : root.usual;
+        // A capsule while it is one line; taller, the same corners.
+        radius: min(self.height, root.usual) / 2;
         opacity: root.state == "idle" ? 0 : 1;
-        animate opacity { duration: Theme.fast; }
-        animate y { duration: Theme.morph; easing: ease-out; }
+        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
 
         row := HorizontalLayout {
-            padding-left: Theme.sp-3;
+            padding-left: Theme.sp-4;
             padding-right: Theme.sp-4;
             spacing: Theme.sp-2;
 
-            Rectangle {
+            // An error needs the room for its words: no waveform then.
+            if root.state != "error": Rectangle {
                 width: 13 * 3px + 12 * 2px;
                 // Writing: the waveform breathes, 1.1 s each way.
                 opacity: root.settled && !Theme.reduced-motion ? 0.725 + 0.275 * cos(animation-tick() / 1100ms * 180deg) : 1;
@@ -48,17 +88,17 @@ export component VoicePillWindow inherits Window {
                     height: 3px + 21px * level;
                     border-radius: 1.5px;
                     background: root.wave-color;
-                    animate height { duration: Theme.reduced-motion ? 0ms : 60ms; }
+                    animate height { duration: Theme.reduced-motion ? 0ms : 60ms; easing: Motion.ease-out; }
                 }
             }
 
             Text {
                 text: root.say;
-                font-size: Theme.caption;
+                font-size: root.tight ? Theme.t-caption : Theme.t-small;
                 font-weight: root.state == "error" ? 400 : 600;
                 color: Theme.label;
                 vertical-alignment: center;
-                wrap: word-wrap;
+                wrap: root.tight ? word-wrap : no-wrap;
                 overflow: elide;
                 horizontal-stretch: 1;
             }

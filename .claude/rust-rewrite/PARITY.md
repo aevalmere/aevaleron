@@ -1139,3 +1139,122 @@ Folded from the lanes' entries files at the final merges. Each line names the ba
 ### NEW-06
 
 - B-166: status: done; evidence: SMOKE noOutputInput, ui-shots paidHopAsksFirst
+
+## 28. The liquid branch (rust/liquid): what changed against the rows above
+
+Nothing in this section has been seen in a shown window. It was checked by build, lint, unit tests and the
+page pictures (`selftest::shots::pages`, 152 PNGs, plus 76 under each contrast theme). The list of what still needs a real desktop is in
+`lanes/liquid.md`.
+
+### Settings (IPC-22 and the Settings pages)
+
+- Page names in the rail and on the pages: "Providers" is now "AI services"; "Agents" (the page about Claude
+  Code, Codex and the like) is now "Coding agents"; "Tasks" keeps its name (it was "Automation" for part of
+  the branch and went back). Models, Answers, Voice, Privacy, Shortcuts and General are unchanged. The page
+  ids (`pg-providers`, `pg-agent`, `pg-watch`, ...) did not change.
+- AI services: one Connect list (installed command-line tools, then OpenRouter and services with a key) and
+  an Advanced fold (other services, the service for each kind of work, the fallback switches). No setting
+  was removed; the per-job picker is the shared Combo.
+- General: the glass control is a five-stop slider (`glassIntensity` 0, 0.25, 0.5, 0.75, 1) with the reason
+  line under it (GLASS-03). Quit asks in the footer ("Keep running" / "Quit anyway").
+- Shortcuts: the rows read "Open the bar", "Ask about an area", "Copy text from screen", "Open the bar for a
+  task", "Hide or show Aevaleron", the same words `hotkeys::action_label` uses in its conflict messages. The
+  tray menu uses them too: "Open the bar…" and "Open the bar for a task…" replace "Ask or do…" and "Do a
+  task…", and "Hide the overlay" is "Hide Aevaleron" (TRAY-03 wording; order and actions unchanged).
+- Coding agents: everything Aevalsistant's settings window had (see below), plus "Also when I am away"
+  (`agents.agentPowerAway`, off by default) and "Undo replace" after a takeover that left its undo note.
+
+### The bar (WIN-11, POS-01, POS-02, POS-08, RKEY rows)
+
+- The bar's window is a fixed see-through stage: the capsule (glass slot 1) and one tray under it (slot 2)
+  sit inside a 24 px margin (`layout::BAR_MARGIN`, was 20 in WIN-11) that holds their shadow. Rest height 56
+  (`BAR_REST`), column 480 (`BAR_COLUMN`). The orb is slot 0 and the layout editor's card slot 3 (kept in
+  the tree and driven by `visible`, so its slot is released). `input_bounds` and `INPUT_MAX_HEIGHT` are
+  kept and tested but the app no longer calls them.
+- The minimise button: lane L5 removed it from the capsule, the fix pass put it back. It is in the capsule
+  again, wired to `overlay:minimize`, with the tip "Minimize (Ctrl+M)" and a place in the Tab ring. What
+  closes what is as before. No departure.
+- Tab ring: token, field, mic, area, Settings, minimise, then the tray's buttons. The mic also answers
+  Ctrl+Shift+M. Announcements go through the accessibility tree (`ui::a11y::say`), falling back to a UI
+  Automation notification (`windows::announce`). The orb has no focus stop: its window never takes focus.
+- First run with no AI service shows one line with Connect; the examples and the Enter hint wait for a
+  service.
+- A task sent with Enter clears the field at once and the token says "Starting"; a second Enter is ignored
+  until `agent:start` answers; a failure or 20 s of silence gives the words back. Once the task's window
+  has opened (`agent:begin`) the words are still kept until the start answers, so a start refused as busy
+  gives them back with "A task is already running. Esc stops it."; silence after the window opened counts
+  as started.
+
+### Glass (GLASS-01 to GLASS-08, NEW-12)
+
+- GLASS-01 is replaced. There are no JPEG frames and no `glass:frame` event (EVT-35) for native pages: the
+  `aeval-glass` crate renders one picture (a plate) per glass surface from a grab of what is behind the
+  window, and Slint draws it under the surface's content (`ui/glass.slint`, `src/ui/glass.rs`,
+  `src/backdrop.rs`). Pace: 10 Hz only after the app's own events (show, move, size), 4 Hz for thin glass
+  and 2 Hz for thick while the desktop behind keeps changing, nothing while nothing is shown.
+- GLASS-02: solid (plain paper) when the window cannot be hidden from capture (also per window, when
+  `flags::protect` fails), a Windows contrast theme, three capture failures (probed again every 30 s without flapping
+  the tier), a private app in front, the slider at 0, or a surface over 2.5 million pixels (a window
+  maximised at 1440p or 4K is paper; at 1080p it stays glass).
+- GLASS-08: the contrast floor is in the engine and tested there (`glass/tests/plates.rs`): ink, label-2 and
+  danger on bare glass and ink on every wash, at scales 1 to 1.75 and every slider stop. Label-2 and label-3
+  on a wash are not covered by the floor; pages use ink on washes.
+- Thin glass: bar capsule, tray, orb, voice pill, agents card, note card, pointer card, lens chip. Thick
+  glass: answer window, History, Settings. The thick windows are opaque: no desktop shows through, and their
+  outer pixels melt into the shadow (`0.17 + 0.06 * spc`), so over a dark desktop they are light plates
+  with a soft edge and no frame.
+- Timing: a bar plate takes under 2 ms on an idle fast core, about 3 ms on a slow core and 5 to 6 ms under
+  load; the glass thread asks Windows for fast cores (`backdrop::prefer_fast_cores`).
+- No outlines anywhere; the DWM border is off (`DWMWA_COLOR_NONE`).
+
+### Aevalsistant inside Aevaleron (new; no Electron row)
+
+- Watching: Claude Code, Codex, Gemini, Cursor, Copilot, OpenCode and Windsurf hooks (as before), the Claude
+  and ChatGPT desktop apps (event driven, no poll), Freebuff, and "apps that count as work" (Blender by
+  default, with a picker).
+- Keep awake while they work, display on, lid shut, "Keep awake for a set time" (`agents:awake`), holds
+  shown in the tray and in Settings, time worked today and in total.
+- Notification cards (done, needs you, an agent's own), reminders, five chime styles and five volumes,
+  Alt+Tab to the agent's window, Esc or a click cancels a countdown.
+- Command line, for an agent's shell (the exe opens no window and exits with the answer's code: 0 done, 1
+  refused or not shown, 2 bad command or app not running):
+  `Aevaleron.exe --awake <30m|2h|1h30m|45|on|off> [reason]`, `--sleep`, `--restart`, `--shutdown`,
+  `--notify <title> [detail] [--needs-you]`, `--status`, with `--agent <id>` anywhere. `--hook` is the
+  agents' hook entry and `--uninstall-agents` is what the uninstaller runs.
+- Sleep has a 15 s countdown, restart and shutdown 60 s; the countdown only runs while its card is shown and
+  someone is at the keyboard, unless "Also when I am away" is on. A request with nobody there is refused
+  unless that switch is on.
+- The guide in `~/.claude/CLAUDE.md` (between `<!-- aevaleron:start -->` and `<!-- aevaleron:end -->`).
+- Replace Aevalsistant (Settings, Coding agents): asks it to close, swaps its hook entries and guide for
+  ours, removes its startup entry, imports its settings and times. Each file is copied first
+  (`<file>.aevaleron-takeover-<stamp>.bak`), writes are atomic, and an undo note makes "Undo replace"
+  possible. `agentSleep`, `agentPower` and `chats` change only when Aevalsistant's file says so.
+- Pipes: `\\.\pipe\aevaleron.agents.<user>` (hooks) and `...cmd` (commands), both with a DACL for this
+  account, SYSTEM and Administrators.
+- Installer: the uninstaller runs `--uninstall-agents` before deleting files; `CloseRunningApp` asks the app
+  to quit over its pipe before it ends processes. The NSIS changes have not been compiled (no makensis here).
+
+### Answer window and History (POS-10, POS-11, HIST rows)
+
+- Thick glass, drawn menus (the Win32 popup is no longer used by the answer window), styled prose with
+  links, a follow-up field at the foot, stepped growth while streaming, fades at the top edge and at the
+  right of wide code. A code block's plate is opaque (the plate tone under the fill-2 wash), so its fade
+  ends in the same tone; glass does not show through code. Left and Right scroll a wide block while the
+  ring is on it, and stay with the caret while the follow-up field has focus. Confirm card: "Skip this step", "Allow for the rest of this task", "Allow once",
+  "Stop task".
+- `history:list` rows gained `preview` (the reply's first line without markdown). Nothing was renamed.
+- Errors: the free-service-busy sentence and its button say "AI service" ("Add an AI service");
+  `tools/fixtures/llm/errors.json` pins the words. The copy action is "Copy error details".
+
+### Accessibility (new; no Electron row)
+
+- Every page window has a UI Automation tree (`src/a11y`): each item with an accessible role in the .slint
+  files, with name, value, state, place and its actions (press, switch, choose, expand, set text, set
+  number), keyboard focus and live announcements. `build.rs` compiles the pages with `EmbedFiles` so the
+  accessible properties are kept; text is always drawn from the system's fonts.
+- Windows contrast themes: the Theme tokens take the person's colours (window, text, highlight, disabled
+  text, links), shadows go, glass is a plain plate of the window colour, and every control that is only a
+  wash draws a 1 px edge. A change of theme or system colours reaches the pages at once
+  (`WM_SETTINGCHANGE`, `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`). A disabled control is not faded there.
+- The voice pill's room grows with the Windows text size; the microphone error wraps to as many as three
+  lines.

@@ -33,9 +33,12 @@ use self::desktop_ops::DesktopAdapter;
 use self::settings::StoreSettings;
 
 /// The services main.js built at `app.whenReady`.
+/// The skills, read from disk the first time something asks for them.
+pub type LazySkills = std::sync::LazyLock<Skills, Box<dyn FnOnce() -> Skills + Send>>;
+
 pub struct Services {
     pub llm: Arc<Llm>,
-    pub skills: Skills,
+    pub skills: LazySkills,
     pub settings: Arc<StoreSettings>,
     pub desktop: Arc<DesktopAdapter>,
     pub agent: Agent,
@@ -295,7 +298,11 @@ pub fn setup(app: &AppHandle) {
     let skills_dir = std::env::current_exe()
         .ok()
         .and_then(|e| crate::skills::folder_of(&e));
-    let skills = Skills::load(skills_dir.as_deref());
+    // Read off the UI thread, just after: nothing at startup waits for
+    // the skill files, and whoever asks first (the bar's menu, a question)
+    // waits only if the read is not done yet.
+    let skills: LazySkills =
+        std::sync::LazyLock::new(Box::new(move || Skills::load(skills_dir.as_deref())));
     let settings = Arc::new(StoreSettings);
     let desktop = Arc::new(DesktopAdapter::new(crate::desktop::client().clone()));
     let rt = tokio::runtime::Handle::try_current()
@@ -309,6 +316,14 @@ pub fn setup(app: &AppHandle) {
         desktop,
         agent,
     });
+
+    let _ = std::thread::Builder::new()
+        .name("skills-load".into())
+        .spawn(|| {
+            if let Some(s) = try_services() {
+                std::sync::LazyLock::force(&s.skills);
+            }
+        });
 
     desktop_ops::init_desktop_deps(app);
 

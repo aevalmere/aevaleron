@@ -1,7 +1,10 @@
 //! Push to talk: hold the dictation chord (Ctrl+Win unless changed) in any
 //! app, speak, let go. RegisterHotKey cannot see a chord of modifiers alone
 //! or a key being let go, so this is a low-level keyboard hook on a thread
-//! of its own. It only watches: nothing is swallowed except the chord's own
+//! of its own. The hook is there only while something needs it ([`need`]):
+//! dictation is on, or an agent's card is up and Alt+Tab should jump to it.
+//! Without either, no keystroke on this PC passes through this process.
+//! It only watches: nothing is swallowed except the chord's own
 //! key (when it has one), Space while the chord is held (which keeps
 //! listening hands-free, as in Wispr Flow) and Esc while listening (cancel).
 //! Another key pressed with the chord (Ctrl+Win+D, Ctrl+Win+Right) is that
@@ -16,6 +19,7 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::insert::OWN_INPUT;
@@ -171,6 +175,11 @@ enum Phase {
 const VK_SPACE: u16 = 0x20;
 const VK_ESCAPE: u16 = 0x1B;
 
+/// Shift, Ctrl, Alt or Win, either side.
+fn is_modifier(vk: u16) -> bool {
+    matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
+}
+
 /// The chord's state, fed every key the person presses. Pure, so the tests
 /// drive it with plain key codes.
 pub struct Machine {
@@ -208,6 +217,29 @@ impl Machine {
             _ => return false,
         }
         true
+    }
+
+    /// Whether Windows should be asked what is really held before `vk` is
+    /// taken in ([`Machine::resync`]). That question is five calls, and the
+    /// hook sees every key typed anywhere, so it is asked only when the
+    /// answer can matter:
+    /// - `vk` is a modifier, or the chord's own key: a chord may be about
+    ///   to complete, and a modifier pressed out of the hook's sight (before
+    ///   it was installed, or on the lock screen) has to count;
+    /// - a modifier is believed down, or a chord is in progress: one let go
+    ///   out of sight must not stay down.
+    ///
+    /// Plain typing with nothing held asks nothing.
+    pub fn wants_phys(&self, vk: u16) -> bool {
+        let m = self.mods;
+        is_modifier(vk)
+            || m.ctrl
+            || m.alt
+            || m.shift
+            || m.win
+            || self.key_down
+            || self.phase != Phase::Idle
+            || self.chord.is_some_and(|c| c.key == Some(vk))
     }
 
     /// Takes the other modifiers from `phys`; the one `vk` names is about
@@ -358,8 +390,96 @@ static EVENTS: OnceLock<Mutex<mpsc::Sender<Event>>> = OnceLock::new();
 
 /// Sets the chord (None turns dictation off).
 pub fn set_chord(chord: Option<Chord>) {
-    if let Some(m) = MACHINE.lock().as_mut() {
-        m.set_chord(chord);
+    let on = chord.is_some();
+    let started = match MACHINE.lock().as_mut() {
+        Some(m) => {
+            m.set_chord(chord);
+            true
+        }
+        None => false,
+    };
+    if started {
+        need(Why::Dictation, on);
+    }
+}
+
+/// What the keyboard hook is wanted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A dictation chord is set: the hook is how it is heard.
+    Dictation = 1,
+    /// An agent's card is on screen: Alt+Tab jumps to that agent's window.
+    Card = 2,
+}
+
+struct Hooked {
+    /// The reasons that hold now, as bits of [`Why`].
+    why: u8,
+    /// The hook thread's id while the hook is installed.
+    thread: Option<u32>,
+    /// A hook thread was started and has not said yet how it went.
+    starting: bool,
+}
+
+static HOOKED: Mutex<Hooked> = parking_lot::const_mutex(Hooked {
+    why: 0,
+    thread: None,
+    starting: false,
+});
+
+/// What [`need`] does about the hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Start the hook thread.
+    Install,
+    /// Tell the hook thread with this id to leave.
+    Quit(u32),
+    Nothing,
+}
+
+/// Wanted and not there: install, unless a thread is already on its way.
+/// Not wanted and there: quit. A thread still starting when the last
+/// reason goes sees that for itself once its hook is in, and leaves.
+fn step(wanted: bool, thread: Option<u32>, starting: bool) -> Step {
+    match (wanted, thread) {
+        (true, None) if !starting => Step::Install,
+        (false, Some(id)) => Step::Quit(id),
+        _ => Step::Nothing,
+    }
+}
+
+/// The reasons that hold once `why` is switched `on` or off.
+fn reasons(now: u8, why: Why, on: bool) -> u8 {
+    if on {
+        now | why as u8
+    } else {
+        now & !(why as u8)
+    }
+}
+
+/// Says that `why` does or does not hold any more. The hook is installed
+/// when the first reason arrives and removed when the last one goes, so
+/// with dictation off and no card up there is no hook and no hook thread.
+/// Before [`start`] nothing is installed: there is nobody to hear events.
+///
+/// Never waits: this is reached on the UI thread while a window is being
+/// shown (the agents card), and it used to hold there for up to 2 s until
+/// the hook thread answered.
+pub fn need(why: Why, on: bool) {
+    let mut h = HOOKED.lock();
+    h.why = reasons(h.why, why, on);
+    if EVENTS.get().is_none() {
+        return;
+    }
+    match step(h.why != 0, h.thread, h.starting) {
+        Step::Install => h.starting = install(),
+        Step::Quit(id) => {
+            // SAFETY: posting to a thread of ours; it ends its message
+            // loop and takes the hook out.
+            unsafe { wm::PostThreadMessageW(id, wm::WM_QUIT, 0, 0) };
+            h.thread = None;
+        }
+        Step::Nothing => {}
     }
 }
 
@@ -399,17 +519,26 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         let up = msg == wm::WM_KEYUP || msg == wm::WM_SYSKEYUP;
         if (down || up) && k.dwExtraInfo != OWN_INPUT {
             let vk = k.vkCode as u16;
-            let phys = physical_mods();
             // agents lane: Alt+Tab while an agent's card is up jumps to
             // that agent's window. Only a real key press (not an injected
-            // one), and the card decides whether it takes it.
+            // one), and the card decides whether it takes it. Whether Alt
+            // is held comes with the event itself.
             let typed = (k.flags & wm::LLKHF_INJECTED) == 0;
-            if down && vk == 0x09 && phys.alt && typed && crate::agents::alt_tab() {
+            let alt = (k.flags & wm::LLKHF_ALTDOWN) != 0;
+            if down && vk == 0x09 && alt && typed && crate::agents::alt_tab() {
                 return 1;
+            }
+            // agents lane: Esc calls off a countdown whose card is up. The
+            // key still goes to the app it was typed in.
+            if down && vk == VK_ESCAPE && typed {
+                crate::agents::escape();
             }
             let (event, swallow) = match MACHINE.lock().as_mut() {
                 Some(m) => {
-                    m.resync(phys, vk);
+                    // Not for every key: see Machine::wants_phys.
+                    if m.wants_phys(vk) {
+                        m.resync(physical_mods(), vk);
+                    }
                     m.on_key(vk, down)
                 }
                 None => (None, false),
@@ -426,13 +555,15 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     unsafe { wm::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Installs the hook on its own thread and hands its events to `on_event`
-/// on another, so the hook returns at once.
+/// Hands the hook's events to `on_event` on a thread of their own, so the
+/// hook returns at once, and installs the hook if a chord is set or a card
+/// already asked for it.
 pub fn start(chord: Option<Chord>, on_event: impl Fn(Event) + Send + 'static) {
     let (tx, rx) = mpsc::channel::<Event>();
     if EVENTS.set(Mutex::new(tx)).is_err() {
         return;
     }
+    let on = chord.is_some();
     *MACHINE.lock() = Some(Machine::new(chord));
     let _ = std::thread::Builder::new()
         .name("voice-ptt-events".into())
@@ -441,23 +572,47 @@ pub fn start(chord: Option<Chord>, on_event: impl Fn(Event) + Send + 'static) {
                 on_event(e);
             }
         });
-    let _ = std::thread::Builder::new()
+    need(Why::Dictation, on);
+}
+
+/// Starts a thread that installs the hook and pumps the messages a
+/// low-level hook needs. The thread writes its own id into [`HOOKED`] once
+/// the hook is in; nobody waits for it. True when the thread started.
+fn install() -> bool {
+    let spawned = std::thread::Builder::new()
         .name("voice-ptt".into())
-        .spawn(|| {
-            // SAFETY: a low-level hook for this module, kept for the life of the
-            // app; this thread pumps the messages it needs.
+        .spawn(move || {
+            // SAFETY: a low-level hook for this module; this thread pumps
+            // the messages it needs until `need` posts it WM_QUIT.
             unsafe {
+                // A thread has a message queue from the first time it asks
+                // for a message. The id is published only after that, so
+                // a WM_QUIT posted to it cannot be lost.
+                let mut msg: wm::MSG = std::mem::zeroed();
+                wm::PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_NOREMOVE);
                 let module = GetModuleHandleW(std::ptr::null());
                 let h = wm::SetWindowsHookExW(wm::WH_KEYBOARD_LL, Some(hook), module, 0);
-                if h.is_null() {
-                    crate::crash::write("voice-ptt", "SetWindowsHookExW failed");
-                    return;
+                {
+                    let mut hooked = HOOKED.lock();
+                    hooked.starting = false;
+                    if h.is_null() {
+                        drop(hooked);
+                        crate::crash::write("voice-ptt", "SetWindowsHookExW failed");
+                        return;
+                    }
+                    if hooked.why == 0 {
+                        // The last reason went while this was starting.
+                        drop(hooked);
+                        wm::UnhookWindowsHookEx(h);
+                        return;
+                    }
+                    hooked.thread = Some(GetCurrentThreadId());
                 }
-                let mut msg: wm::MSG = std::mem::zeroed();
                 while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
                 wm::UnhookWindowsHookEx(h);
             }
         });
+    spawned.is_ok()
 }
 
 #[cfg(test)]
@@ -472,6 +627,36 @@ mod tests {
         keys.iter()
             .filter_map(|(k, d)| m.on_key(*k, *d).0)
             .collect()
+    }
+
+    #[test]
+    fn the_hook_is_started_once_and_never_waited_for() {
+        assert_eq!(step(true, None, false), Step::Install);
+        // A thread is already on its way: not a second one.
+        assert_eq!(step(true, None, true), Step::Nothing);
+        assert_eq!(step(true, Some(7), false), Step::Nothing);
+        assert_eq!(step(false, Some(7), false), Step::Quit(7));
+        // The last reason went while the thread was starting: it sees
+        // that itself when its hook is in.
+        assert_eq!(step(false, None, true), Step::Nothing);
+        assert_eq!(step(false, None, false), Step::Nothing);
+    }
+
+    #[test]
+    fn the_hook_is_wanted_while_any_reason_holds() {
+        let none = 0u8;
+        let dictation = reasons(none, Why::Dictation, true);
+        assert_ne!(dictation, 0);
+        // A card comes and goes while dictation is on: still wanted.
+        let both = reasons(dictation, Why::Card, true);
+        assert_ne!(reasons(both, Why::Card, false), 0);
+        // Dictation off with a card up: wanted until the card goes too.
+        let card = reasons(both, Why::Dictation, false);
+        assert_ne!(card, 0);
+        assert_eq!(reasons(card, Why::Card, false), 0);
+        // Saying it twice changes nothing.
+        assert_eq!(reasons(dictation, Why::Dictation, true), dictation);
+        assert_eq!(reasons(none, Why::Card, false), 0);
     }
 
     #[test]
@@ -529,6 +714,39 @@ mod tests {
         );
         let mut off = Machine::new(None);
         assert_eq!(feed(&mut off, &[(CTRL, true), (WIN, true)]), []);
+    }
+
+    #[test]
+    fn windows_is_asked_about_modifiers_only_when_it_can_matter() {
+        const D: u16 = 0x44;
+        let mut m = Machine::new(parse("Ctrl+Alt+D").ok());
+        // Plain typing with nothing held: no question, down or up.
+        for vk in [0x41, VK_SPACE, 0x0D, VK_ESCAPE, 0x09, 0x70] {
+            assert!(!m.wants_phys(vk), "{vk:#x}");
+        }
+        // A modifier, either side, and the chord's own key: asked.
+        for vk in [0x10, 0x11, 0x12, 0xA0, 0xA3, 0xA5, 0x5B, 0x5C, D] {
+            assert!(m.wants_phys(vk), "{vk:#x}");
+        }
+        // While a modifier is believed down every key asks, so one let go
+        // out of sight is found out by the next key.
+        assert_eq!(m.on_key(0x10, true), (None, false));
+        assert!(m.wants_phys(0x41));
+        m.resync(Mods::default(), 0x41);
+        assert_eq!(m.on_key(0x41, true), (None, false));
+        assert!(!m.wants_phys(0x41));
+        // A chord in progress asks until every part of it is up again.
+        assert_eq!(m.on_key(CTRL, true), (None, false));
+        assert_eq!(m.on_key(0x12, true), (None, false));
+        assert_eq!(m.on_key(D, true), (Some(Event::Start), true));
+        assert!(m.wants_phys(0x41));
+        m.on_key(D, false);
+        m.on_key(0x12, false);
+        m.on_key(CTRL, false);
+        assert!(!m.wants_phys(0x41));
+        // With dictation off there is no chord key to ask for.
+        let off = Machine::new(None);
+        assert!(!off.wants_phys(D) && off.wants_phys(CTRL));
     }
 
     #[test]

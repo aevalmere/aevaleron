@@ -376,7 +376,9 @@ pub fn set_sheet(app: &AppHandle, label: &str, top: f64, height: f64) {
 }
 
 /// Sizes a transcript-following window to its content; `room_around`
-/// keeps the edge nearest the bar and grows away from it.
+/// keeps the edge nearest the bar and grows away from it. The window
+/// glides to its new size: the page asks in steps while words stream, so
+/// this is a move now and then, not one per line.
 fn follow_content(app: &AppHandle, label: &str, content: f64) {
     let Some(h) = hwnd(app, label) else {
         return;
@@ -395,8 +397,7 @@ fn follow_content(app: &AppHandle, label: &str, content: f64) {
         return;
     }
     mark_app(label);
-    motion::stop(h);
-    motion::set_glass(h, to);
+    motion::animate(h, None, to, layout::T_OUT_GROW, None);
     with(app, label, |o| o.rect = Some(to));
 }
 

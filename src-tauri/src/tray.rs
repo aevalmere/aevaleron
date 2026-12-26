@@ -19,7 +19,7 @@ use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, Pred
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 
-use crate::agents::TrayRow;
+use crate::agents::TrayView;
 use crate::shell::AppHandle;
 use crate::state::shared;
 
@@ -141,6 +141,13 @@ pub struct Input<'a> {
     pub now: u64,
 }
 
+/// A menu entry that opens something, in the words the shortcut has
+/// everywhere else, with the dots such an entry carries.
+fn menu_label(action: &str) -> String {
+    let words = crate::hotkeys::action_label(action).unwrap_or_default();
+    format!("{words}…")
+}
+
 fn check_item(u: &Value, m: &Manual, now: u64) -> Item {
     let status = u["status"].as_str().unwrap_or("");
     let version = u["version"].as_str().unwrap_or("");
@@ -187,7 +194,14 @@ pub fn template(i: &Input) -> Vec<Item> {
         out.push(Item::new("stop", "Stop the task", Some("Esc".into())));
         out.push(Item::sep());
     }
-    out.push(Item::new("capture", "Ask or do…", key("captureQuery")));
+    // The two bar entries carry the words Settings and the shortcut
+    // messages use for the same actions (hotkeys::action_label), so one
+    // thing has one name wherever it is listed.
+    out.push(Item::new(
+        "capture",
+        menu_label("captureQuery"),
+        key("captureQuery"),
+    ));
     out.push(Item::new(
         "region",
         "Ask about an area…",
@@ -199,12 +213,16 @@ pub fn template(i: &Input) -> Vec<Item> {
         "Copy text from screen…",
         key("copyRegionText"),
     ));
-    out.push(Item::new("agent", "Do a task…", key("agentTask")));
+    out.push(Item::new(
+        "agent",
+        menu_label("agentTask"),
+        key("agentTask"),
+    ));
     out.push(Item::sep());
     let toggle = if i.hidden {
-        "Show the overlay"
+        "Show Aevaleron"
     } else {
-        "Hide the overlay"
+        "Hide Aevaleron"
     };
     out.push(Item::new("toggle", toggle, key("toggleVisibility")));
     out.push(Item::new("new", "New conversation", None));
@@ -219,9 +237,10 @@ pub fn template(i: &Input) -> Vec<Item> {
     out
 }
 
-/// The ids of the rows that list coding-agent sessions. A click reports the
-/// row, and `Live::sessions` says which session it shows.
-const SESSION_IDS: [&str; 8] = [
+/// The ids of the rows that list coding-agent sessions, as many as
+/// `agents::TRAY_ROWS`. A click reports the row, and `clicks` says which
+/// session it shows.
+const SESSION_IDS: [&str; crate::agents::TRAY_ROWS] = [
     "session-0",
     "session-1",
     "session-2",
@@ -230,30 +249,83 @@ const SESSION_IDS: [&str; 8] = [
     "session-5",
     "session-6",
     "session-7",
+    "session-8",
+    "session-9",
+    "session-10",
+    "session-11",
+    "session-12",
+    "session-13",
 ];
 
-/// `items` with the coding agents' sessions above the bar's own rows: one
-/// row each, with its state where a chord would be, then how many more
-/// there are. A row whose window is gone is greyed out.
-fn with_sessions(mut items: Vec<Item>, rows: &[TrayRow], more: usize) -> Vec<Item> {
-    if rows.is_empty() {
+/// The rows for watched apps that are open. Never clicked.
+const APP_IDS: [&str; 6] = ["app-0", "app-1", "app-2", "app-3", "app-4", "app-5"];
+
+/// The rows for agents' holds. A click lets the hold go.
+const HOLD_IDS: [&str; 8] = [
+    "hold-0", "hold-1", "hold-2", "hold-3", "hold-4", "hold-5", "hold-6", "hold-7",
+];
+
+/// The rows that say what is wrong. Never clicked.
+const PROBLEM_IDS: [&str; 6] = [
+    "problem-0",
+    "problem-1",
+    "problem-2",
+    "problem-3",
+    "problem-4",
+    "problem-5",
+];
+
+/// `items` with the coding agents' part above the bar's own rows, in the
+/// order Aevalsistant's menu had: what is keeping the PC awake, one row per
+/// session with its state where a chord would be (greyed out when its
+/// window is gone), how many more there are, the watched apps that are
+/// open, the holds (a click lets one go), the time worked today, what is
+/// wrong, and the way to call off a sleep that is counting down. Nothing is
+/// added while agent watching is off.
+fn with_agents(mut items: Vec<Item>, view: &TrayView) -> Vec<Item> {
+    if view.status.is_empty() {
         return items;
     }
     let at = items.iter().position(|it| it.id == "capture").unwrap_or(0);
-    let mut block: Vec<Item> = rows
-        .iter()
-        .zip(SESSION_IDS)
-        .map(|(row, id)| {
-            // A menu reads a single & as "underline the next letter".
-            let label = row.label.replace('&', "&&");
-            Item {
-                enabled: row.can_jump,
-                ..Item::new(id, label, Some(row.status.clone()))
-            }
-        })
-        .collect();
-    if more > 0 {
+    // A menu reads a single & as "underline the next letter".
+    let plain = |text: &str| text.replace('&', "&&");
+    let mut block = vec![Item::disabled("agents-status", plain(&view.status))];
+    block.extend(view.rows.iter().zip(SESSION_IDS).map(|(row, id)| Item {
+        enabled: row.can_jump,
+        ..Item::new(id, plain(&row.label), Some(row.status.clone()))
+    }));
+    if view.more > 0 {
+        let more = view.more;
         block.push(Item::disabled("sessions-more", format!("{more} more")));
+    }
+    block.extend(
+        view.apps
+            .iter()
+            .zip(APP_IDS)
+            .map(|((label, age), id)| Item {
+                enabled: false,
+                ..Item::new(id, plain(label), Some(age.clone()))
+            }),
+    );
+    block.extend(view.holds.iter().zip(HOLD_IDS).map(|(hold, id)| {
+        let left = format!("{} \u{b7} click to release", hold.left);
+        Item::new(id, plain(&hold.label), Some(left))
+    }));
+    if !view.today.is_empty() {
+        block.push(Item::disabled("agents-today", plain(&view.today)));
+    }
+    block.extend(
+        view.problems
+            .iter()
+            .zip(PROBLEM_IDS)
+            .map(|(text, id)| Item::disabled(id, plain(text))),
+    );
+    if let Some(kind) = view.cancel {
+        block.push(Item::new(
+            "agents-cancel",
+            format!("Cancel the {kind}"),
+            None,
+        ));
     }
     block.push(Item::sep());
     let rest = items.split_off(at);
@@ -262,9 +334,36 @@ fn with_sessions(mut items: Vec<Item>, rows: &[TrayRow], more: usize) -> Vec<Ite
     items
 }
 
-/// Which session row an id names.
-fn slot_of(id: &str) -> Option<usize> {
-    SESSION_IDS.iter().position(|s| *s == id)
+/// Which row of a group an id names.
+fn slot_of(ids: &[&str], id: &str) -> Option<usize> {
+    ids.iter().position(|s| *s == id)
+}
+
+/// The longest tooltip Windows shows, in UTF-16 units.
+const TIP_MAX: usize = 127;
+
+/// The tooltip with what keeps the PC awake after it ("keeping awake,
+/// 2 agents working"), cut to what Windows shows.
+fn tip_with(base: String, agents: &str) -> String {
+    if agents.is_empty() {
+        return base;
+    }
+    let whole = format!("{base} \u{b7} {agents}");
+    if whole.encode_utf16().count() <= TIP_MAX {
+        return whole;
+    }
+    let mut cut = String::new();
+    let mut units = 0;
+    for c in whole.chars() {
+        // One unit is kept for the mark that says there was more.
+        if units + c.len_utf16() > TIP_MAX - 1 {
+            break;
+        }
+        units += c.len_utf16();
+        cut.push(c);
+    }
+    cut.push('\u{2026}');
+    cut
 }
 
 /// Labels only, separators as `-`, for the order check.
@@ -413,9 +512,26 @@ fn current_input_parts(app: &AppHandle) -> (Value, bool, bool, Map<String, Value
     )
 }
 
-/// The rows and tooltip for the state right now, and the session behind
-/// each session row.
-fn snapshot(app: &AppHandle) -> (Vec<Item>, String, Vec<String>) {
+/// What the rows that stand for something else stand for, in row order:
+/// the session behind each session row, and the hold behind each hold row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Clicks {
+    sessions: Vec<String>,
+    holds: Vec<String>,
+}
+
+impl Clicks {
+    fn of(view: &TrayView) -> Clicks {
+        Clicks {
+            sessions: view.rows.iter().map(|row| row.session.clone()).collect(),
+            holds: view.holds.iter().map(|hold| hold.key.clone()).collect(),
+        }
+    }
+}
+
+/// The rows and tooltip for the state right now, and what a click on a
+/// session or hold row means.
+fn snapshot(app: &AppHandle) -> (Vec<Item>, String, Clicks) {
     let (update, agent_running, hidden, shortcuts) = current_input_parts(app);
     let m = manual().lock().clone();
     let input = Input {
@@ -426,19 +542,26 @@ fn snapshot(app: &AppHandle) -> (Vec<Item>, String, Vec<String>) {
         manual: &m,
         now: crate::state::now_ms(),
     };
-    let (rows, more) = crate::agents::tray_rows();
+    let view = crate::agents::tray_view();
     // wake lane: the switch for listening for the name, and the tooltip
     // says when the microphone is open for it.
     let voice = crate::voice::settings::get();
-    let items = with_wake(template(&input), voice.wake, &voice.wake_word);
+    let mut items = with_wake(template(&input), voice.wake, &voice.wake_word);
+    // An update that waits for a coding agent says so, not "this answer".
+    let ours = shared(app).lock().busy;
+    if !ours && crate::agents::holds_update() {
+        if let Some(row) = items.iter_mut().find(|it| it.id == "restarting") {
+            row.label = "Restarting when your agents finish…".into();
+        }
+    }
     let mut tip = tooltip(&update, agent_running, &shortcuts);
     if crate::voice::wake::listening() {
         tip = format!("{tip} · listening for {}", voice.wake_word);
     }
     (
-        with_sessions(items, &rows, more),
-        tip,
-        rows.into_iter().map(|row| row.session).collect(),
+        with_agents(items, &view),
+        tip_with(tip, &view.tip),
+        Clicks::of(&view),
     )
 }
 
@@ -498,11 +621,11 @@ thread_local! {
 /// The tray is up (any thread may ask).
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// The session each session row shows, in row order (read when a row is
-/// clicked, from the menu's event thread).
-fn sessions() -> &'static Mutex<Vec<String>> {
-    static S: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Vec::new()))
+/// What the session and hold rows stand for (read when a row is clicked,
+/// from the menu's event thread).
+fn clicks() -> &'static Mutex<Clicks> {
+    static S: OnceLock<Mutex<Clicks>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Clicks::default()))
 }
 
 fn make(item: &Item) -> Handle {
@@ -536,8 +659,8 @@ fn fill(menu: &Menu, handles: &mut Vec<Handle>, items: &[Item]) -> Result<(), St
 }
 
 /// UI thread: applies one snapshot, touching only what changed.
-fn apply(items: Vec<Item>, tip: String, rows: Vec<String>) {
-    *sessions().lock() = rows;
+fn apply(items: Vec<Item>, tip: String, rows: Clicks) {
+    *clicks().lock() = rows;
     LIVE.with(|l| {
         let mut guard = l.borrow_mut();
         let Some(live) = guard.as_mut() else {
@@ -596,7 +719,7 @@ fn apply(items: Vec<Item>, tip: String, rows: Vec<String>) {
 /// Creates the tray (boot, on the UI thread, before hotkeys).
 pub fn init(app: &AppHandle) -> Result<(), String> {
     let (items, tip, rows) = snapshot(app);
-    *sessions().lock() = rows;
+    *clicks().lock() = rows;
     let menu = Menu::new();
     let mut handles = Vec::new();
     fill(&menu, &mut handles, &items)?;
@@ -795,19 +918,47 @@ fn on_menu(app: &AppHandle, id: &str) {
             // wake lane
             "wake" => crate::voice::wake::toggle(&app),
             "quit" => app.exit(0),
+            // agents lane: a sleep, restart or shutdown that counts down.
+            // These take locks, write the power plan and the settings file
+            // and move windows, so they run off the runtime's workers.
+            "agents-cancel" => {
+                blocking("tray-agents-cancel", || {
+                    crate::agents::cancel_power();
+                });
+            }
             other => {
                 if let Some(session) = session_of(other) {
-                    crate::agents::jump(&session);
+                    blocking("tray-agents-jump", move || {
+                        crate::agents::jump(&session);
+                    });
+                } else if let Some(key) = hold_of(other) {
+                    blocking("tray-agents-release", move || {
+                        crate::agents::release_hold(&key);
+                    });
                 }
             }
         }
     });
 }
 
+/// Runs `work` on a thread that may block, with a crash in it written
+/// down instead of taking the app with it.
+fn blocking(scope: &'static str, work: impl FnOnce() + Send + 'static) {
+    crate::shell::async_runtime::spawn_blocking(move || {
+        let _ = crate::crash::guard(scope, work);
+    });
+}
+
 /// The session behind a clicked session row.
 fn session_of(id: &str) -> Option<String> {
-    let slot = slot_of(id)?;
-    sessions().lock().get(slot).cloned()
+    let slot = slot_of(&SESSION_IDS, id)?;
+    clicks().lock().sessions.get(slot).cloned()
+}
+
+/// The hold behind a clicked hold row.
+fn hold_of(id: &str) -> Option<String> {
+    let slot = slot_of(&HOLD_IDS, id)?;
+    clicks().lock().holds.get(slot).cloned()
 }
 
 // ---- wake lane: the switch for listening for the name, and the mark ----
@@ -865,6 +1016,7 @@ fn mark(px: &mut [u8], w: u32, h: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{TrayHold, TrayRow};
     use serde_json::json;
 
     fn shortcuts() -> Map<String, Value> {
@@ -894,12 +1046,12 @@ mod tests {
         assert_eq!(
             l,
             vec![
-                "Ask or do…",
+                "Open the bar…",
                 "Ask about an area…",
                 "Copy text from screen…",
-                "Do a task…",
+                "Open the bar for a task…",
                 "-",
-                "Hide the overlay",
+                "Hide Aevaleron",
                 "New conversation",
                 "Close all answer windows",
                 "History…",
@@ -921,7 +1073,15 @@ mod tests {
             &l[..4],
             ["Restart to update to 1.2.0", "-", "Stop the task", "-"]
         );
-        assert!(l.contains(&"Show the overlay".to_string()));
+        assert!(l.contains(&"Show Aevaleron".to_string()));
+        // One name per action: the bar entries say what Settings and the
+        // shortcut messages say, with the dots of an entry that opens
+        // something.
+        for action in ["captureQuery", "agentTask"] {
+            let words = crate::hotkeys::action_label(action).unwrap();
+            assert!(l.contains(&format!("{words}…")), "{words}");
+        }
+        assert!(!l.iter().any(|x| x.contains("overlay")), "{l:?}");
         let pending = json!({"status": "ready", "version": "1.2.0", "restartPending": true});
         let l = labels_for(pending, false, false, Manual::Idle);
         assert_eq!(l[0], "Restarting after this answer…");
@@ -978,7 +1138,7 @@ mod tests {
         let t = base.iter().position(|it| it.id == "toggle").unwrap();
         assert_eq!(
             diff(&base, &hidden),
-            [Change::Text(t, "Show the overlay".into())]
+            [Change::Text(t, "Show Aevaleron".into())]
         );
         // A task starting adds rows: replaced in place, not swapped.
         let running = items_for(idle, true, false, Manual::Idle);
@@ -994,56 +1154,197 @@ mod tests {
         }
     }
 
+    /// The agents' part as it is with these sessions and nothing else.
+    fn watching(rows: &[TrayRow], more: usize) -> TrayView {
+        TrayView {
+            status: "Keeping awake: 1 agent working".into(),
+            rows: rows.to_vec(),
+            more,
+            tip: "keeping awake, 1 agent working".into(),
+            ..TrayView::default()
+        }
+    }
+
     #[test]
     fn sessions_lead_the_menu() {
         let base = items_for(json!({"status": "idle"}), true, false, Manual::Idle);
-        // No sessions, or agent watching off: the menu as it always was.
-        assert_eq!(with_sessions(base.clone(), &[], 0), base);
+        // Agent watching off: the menu as it always was.
+        assert_eq!(with_agents(base.clone(), &TrayView::default()), base);
         let rows = [
             session("a", "site · Codex", "needs you", true),
             session("b", "R&D · VS Code", "done 3m ago", false),
         ];
-        let items = with_sessions(base.clone(), &rows, 3);
+        let items = with_agents(base.clone(), &watching(&rows, 3));
         let labels: Vec<&str> = items.iter().map(|it| it.label.as_str()).collect();
         assert_eq!(
-            &labels[..7],
+            &labels[..8],
             [
                 "Stop the task",
                 "-",
+                "Keeping awake: 1 agent working",
                 "site · Codex",
                 "R&&D · VS Code",
                 "3 more",
                 "-",
-                "Ask or do…",
+                "Open the bar…",
             ]
         );
-        assert_eq!(text(&items[2]), "site · Codex\tneeds you");
-        assert_eq!((items[2].id, items[3].id), ("session-0", "session-1"));
-        // A session whose window is gone cannot be clicked, nor the count.
-        assert!(items[2].enabled && !items[3].enabled && !items[4].enabled);
-        assert_eq!(items.len(), base.len() + 4);
-        assert_eq!(slot_of("session-1"), Some(1));
-        assert_eq!(slot_of("settings"), None);
+        assert_eq!(text(&items[3]), "site · Codex\tneeds you");
+        assert_eq!(
+            (items[2].id, items[3].id, items[4].id),
+            ("agents-status", "session-0", "session-1")
+        );
+        // The status line, a session whose window is gone and the count
+        // cannot be clicked.
+        assert!(!items[2].enabled && items[3].enabled);
+        assert!(!items[4].enabled && !items[5].enabled);
+        assert_eq!(items.len(), base.len() + 5);
+        assert_eq!(slot_of(&SESSION_IDS, "session-1"), Some(1));
+        assert_eq!(slot_of(&SESSION_IDS, "session-13"), Some(13));
+        assert_eq!(slot_of(&SESSION_IDS, "settings"), None);
+        assert_eq!(slot_of(&HOLD_IDS, "session-1"), None);
         // A minute passing changes one row's text in place.
         let later = [
             rows[0].clone(),
             session("b", "R&D · VS Code", "done 4m ago", false),
         ];
         assert_eq!(
-            diff(&items, &with_sessions(base.clone(), &later, 3)),
-            [Change::Text(3, "R&&D · VS Code\tdone 4m ago".into())]
+            diff(&items, &with_agents(base.clone(), &watching(&later, 3))),
+            [Change::Text(4, "R&&D · VS Code\tdone 4m ago".into())]
         );
         // A session ending replaces the rows inside the same menu.
-        let fewer = with_sessions(base, &rows[..1], 0);
+        let fewer = with_agents(base.clone(), &watching(&rows[..1], 0));
         assert_eq!(diff(&items, &fewer), [Change::Rows]);
+        // Watching on with nothing going on: one line says so.
+        let idle = TrayView {
+            status: "Idle. Sleep is allowed.".into(),
+            ..TrayView::default()
+        };
+        let quiet = with_agents(base.clone(), &idle);
+        assert_eq!(quiet.len(), base.len() + 2);
+        assert_eq!(quiet[2].label, "Idle. Sleep is allowed.");
+        assert!(quiet[3].is_separator());
         // More sessions than rows: the extra ones are only counted.
-        let many: Vec<TrayRow> = (0..10)
+        let many: Vec<TrayRow> = (0..20)
             .map(|i| session(&format!("s{i}"), "x", "working", true))
             .collect();
-        let listed = with_sessions(Vec::new(), &many, 2);
-        assert_eq!(listed.len(), SESSION_IDS.len() + 2);
-        assert_eq!(listed[7].id, "session-7");
-        assert_eq!(listed[8].label, "2 more");
+        let listed = with_agents(Vec::new(), &watching(&many, 2));
+        assert_eq!(listed.len(), SESSION_IDS.len() + 3);
+        assert_eq!(listed[14].id, "session-13");
+        assert_eq!(listed[15].label, "2 more");
+    }
+
+    #[test]
+    fn apps_holds_time_and_problems_follow_the_sessions() {
+        let base = items_for(json!({"status": "idle"}), false, false, Manual::Idle);
+        let view = TrayView {
+            status: "Keeping awake: Blender open, film asked to stay awake (render)".into(),
+            apps: vec![("Blender · open".into(), "12m".into())],
+            holds: vec![
+                TrayHold {
+                    key: "pid:9:900".into(),
+                    label: "film keeps awake · build & test".into(),
+                    left: "1h 48m left".into(),
+                },
+                TrayHold {
+                    key: "cwd:c:\\x".into(),
+                    label: "x keeps awake".into(),
+                    left: "until released".into(),
+                },
+            ],
+            today: "Today: Claude Code 2h 5m, Blender 1h 10m".into(),
+            problems: vec![
+                "Codex: the file is not valid TOML".into(),
+                "Restart open agent sessions once to connect them".into(),
+            ],
+            cancel: Some("sleep"),
+            ..TrayView::default()
+        };
+        let items = with_agents(base.clone(), &view);
+        let block: Vec<(&str, String, bool)> = items[..9]
+            .iter()
+            .map(|it| (it.id, text(it), it.enabled))
+            .collect();
+        let row = |id: &'static str, text: &str, enabled: bool| (id, text.to_string(), enabled);
+        assert_eq!(
+            block,
+            [
+                row(
+                    "agents-status",
+                    "Keeping awake: Blender open, film asked to stay awake (render)",
+                    false
+                ),
+                row("app-0", "Blender · open\t12m", false),
+                // A click lets a hold go, and the row says so.
+                row(
+                    "hold-0",
+                    "film keeps awake · build && test\t1h 48m left · click to release",
+                    true
+                ),
+                row(
+                    "hold-1",
+                    "x keeps awake\tuntil released · click to release",
+                    true
+                ),
+                row(
+                    "agents-today",
+                    "Today: Claude Code 2h 5m, Blender 1h 10m",
+                    false
+                ),
+                row("problem-0", "Codex: the file is not valid TOML", false),
+                row(
+                    "problem-1",
+                    "Restart open agent sessions once to connect them",
+                    false
+                ),
+                row("agents-cancel", "Cancel the sleep", true),
+                row("-", "-", false),
+            ]
+        );
+        assert_eq!(items[9].id, "capture");
+        // What a click on a session or a hold row stands for.
+        let with_rows = TrayView {
+            rows: vec![session("a", "site", "working", true)],
+            ..view
+        };
+        let clicks = Clicks::of(&with_rows);
+        assert_eq!(clicks.sessions, ["a"]);
+        assert_eq!(clicks.holds, ["pid:9:900", "cwd:c:\\x"]);
+        assert_eq!(slot_of(&HOLD_IDS, "hold-1"), Some(1));
+        // The countdown ending takes its row away inside the same menu.
+        let over = TrayView {
+            cancel: None,
+            ..with_rows.clone()
+        };
+        assert_eq!(
+            diff(
+                &with_agents(base.clone(), &with_rows),
+                &with_agents(base, &over)
+            ),
+            [Change::Rows]
+        );
+    }
+
+    #[test]
+    fn the_tooltip_says_what_keeps_the_pc_awake() {
+        let base = || "Aevaleron · Alt+.".to_string();
+        assert_eq!(tip_with(base(), ""), "Aevaleron · Alt+.");
+        assert_eq!(
+            tip_with(base(), "keeping awake, 2 agents working"),
+            "Aevaleron · Alt+. · keeping awake, 2 agents working"
+        );
+        // Windows shows 127 units of a tooltip: a long one is cut there,
+        // and says that it was.
+        let long = format!("keeping awake, {}", "film holding (render), ".repeat(12));
+        let cut = tip_with(base(), &long);
+        assert_eq!(cut.encode_utf16().count(), TIP_MAX);
+        assert!(cut.starts_with("Aevaleron · Alt+. · keeping awake, film holding"));
+        assert!(cut.ends_with('…'));
+        // A character that takes two units is never cut in half.
+        let wide = "\u{1D11E}".repeat(80);
+        let cut = tip_with(base(), &wide);
+        assert!(cut.encode_utf16().count() <= TIP_MAX);
+        assert!(cut.ends_with('…'));
     }
 
     #[test]

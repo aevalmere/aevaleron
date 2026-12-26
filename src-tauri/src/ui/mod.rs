@@ -7,7 +7,10 @@
 //! Everything here runs on the UI thread. A page lives in `PAGES` under its
 //! window's label from `build` until its window is destroyed.
 
+#[path = "../a11y/mod.rs"]
+pub mod a11y;
 pub mod bridge;
+pub mod glass;
 pub mod intent;
 pub mod markdown;
 
@@ -50,6 +53,7 @@ macro_rules! simple_page {
                 spec: $crate::shell::platform::Spec,
             ) -> Result<std::rc::Rc<Self>, String> {
                 let (ui, hwnd) = $crate::ui::create(spec, <$component>::new)?;
+                $crate::ui::glass::attach(&ui, hwnd);
                 Ok(std::rc::Rc::new($name { hwnd, ui }))
             }
         }
@@ -115,6 +119,8 @@ where
     t.set_dark(dark);
     t.set_text_scale(scale);
     t.set_reduced_motion(crate::windows::motion::reduced());
+    // Windows' contrast theme, when one is on: its colours for paper's.
+    a11y::contrast::apply(c);
 }
 
 /// The shell's event sink: one event for one window, on the UI thread.
@@ -133,11 +139,21 @@ pub fn deliver(label: &str, channel: &str, payload: &Value) {
     if caught.is_err() {
         crate::crash::write("page-event", &format!("{label} {channel}"));
     }
+    // An event is how a page changes without a key or a click (an answer
+    // streaming in, a card arriving, words to speak): a screen reader
+    // following this window hears what changed. Free when none is.
+    a11y::touch(p.hwnd());
 }
 
 /// Windows switched between light and dark. The pages stay paper, as
 /// Aevalsistant does, so `now` is not used; they redraw all the same.
 pub fn on_theme_change(_now: bool) {
+    retheme();
+}
+
+/// Themes every page again: something the theme is made from changed
+/// (Windows' light or dark, "Show animations", a contrast theme).
+pub fn retheme() {
     let now = false;
     let _ = platform::post(Box::new(move || {
         DARK.with(|d| d.set(now));
@@ -174,7 +190,9 @@ pub fn on_window_event(w: &Window, e: &shell::WindowEvent) {
 
 /// Which page module draws a page path, and whether its window is
 /// see-through (per-pixel alpha, clicks pass where nothing is drawn) or an
-/// opaque sheet with DWM's rounded corners.
+/// opaque sheet with DWM's rounded corners. Everything that floats over
+/// other apps is see-through, so it can be glass with a shadow of its own:
+/// the two cards as well.
 fn kind_of(page: &str) -> (&'static str, bool) {
     let name = page.rsplit('/').next().unwrap_or(page);
     match name {
@@ -182,8 +200,8 @@ fn kind_of(page: &str) -> (&'static str, bool) {
         "output.html" => ("output", false),
         "settings.html" => ("settings", false),
         "history.html" => ("history", false),
-        "agents.html" => ("agents", false),
-        "region-note.html" => ("note", false),
+        "agents.html" => ("agents", true),
+        "region-note.html" => ("note", true),
         "voice-pill.html" => ("voice-pill", true),
         "region.html" => ("region", true),
         "lens.html" => ("lens", true),
@@ -222,6 +240,8 @@ pub fn create<T: ComponentHandle>(
         return Err("the window was not made".into());
     }
     c.show().map_err(|e| e.to_string())?;
+    // A screen reader can ask for the window from now on.
+    a11y::attach(hwnd, c.window());
     Ok((c, hwnd))
 }
 
@@ -362,4 +382,174 @@ pub fn probe(label: &str, key: &str) -> Value {
 /// The labels of every live page.
 pub fn labels() -> Vec<String> {
     PAGES.with(|p| p.borrow().keys().cloned().collect())
+}
+
+#[cfg(test)]
+mod theme_tests {
+    //! The contrast the Theme tokens promise, measured from ui/theme.slint
+    //! itself, so a colour changed there is checked here.
+
+    const THEME: &str = include_str!("../../ui/theme.slint");
+
+    /// The light value of a colour token: "name: ... dark ? #X : #Y;".
+    fn token(name: &str) -> [f32; 4] {
+        let line = THEME
+            .lines()
+            .find(|l| {
+                l.trim_start()
+                    .starts_with(&format!("out property <color> {name}:"))
+            })
+            .unwrap_or_else(|| panic!("no token {name}"));
+        let hex = line
+            .rsplit('#')
+            .next()
+            .and_then(|h| h.split(';').next())
+            .unwrap_or_else(|| panic!("no colour in {line}"))
+            .trim();
+        let byte = |i: usize| f32::from(u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"));
+        let alpha = if hex.len() >= 8 { byte(6) / 255.0 } else { 1.0 };
+        [byte(0), byte(2), byte(4), alpha]
+    }
+
+    fn linear(v: f32) -> f32 {
+        let v = v / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(c: [f32; 3]) -> f32 {
+        0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
+    }
+
+    fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    fn over(under: [f32; 3], wash: [f32; 4]) -> [f32; 3] {
+        let a = wash[3];
+        [
+            under[0] * (1.0 - a) + wash[0] * a,
+            under[1] * (1.0 - a) + wash[1] * a,
+            under[2] * (1.0 - a) + wash[2] * a,
+        ]
+    }
+
+    fn rgb(c: [f32; 4]) -> [f32; 3] {
+        [c[0], c[1], c[2]]
+    }
+
+    /// The darkest grey the glass lets an interior pixel be: the grey on
+    /// which the engine's own label colour (aeval_glass::LABEL_3, which
+    /// its floor is worked out from) stands at exactly 4.5:1. The engine
+    /// keeps a little above this, so it is the worst case with room.
+    fn glass_floor() -> [f32; 3] {
+        let label = aeval_glass::LABEL_3.map(f32::from);
+        let need = 4.5 * (luminance(label) + 0.05) - 0.05;
+        let mut g = 255.0f32;
+        while g > 0.0 && luminance([g - 0.05, g - 0.05, g - 0.05]) >= need {
+            g -= 0.05;
+        }
+        [g, g, g]
+    }
+
+    /// A contrast theme has its own colour for a disabled control
+    /// (GrayText). Fading that as well takes it under 3:1, so every fade
+    /// of a disabled control is switched off under high contrast.
+    #[test]
+    fn a_disabled_control_is_not_faded_under_a_contrast_theme() {
+        let fades: Vec<&str> = THEME
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("opacity:") && l.contains("enabled"))
+            .collect();
+        assert!(
+            !fades.is_empty(),
+            "the disabled fade moved: update this test"
+        );
+        for l in fades {
+            assert!(l.contains("Theme.high-contrast"), "fades GrayText: {l}");
+        }
+    }
+
+    #[test]
+    fn slate_reads_on_the_quiet_washes() {
+        let floor = glass_floor();
+        let paper = rgb(token("base"));
+        let plate = rgb(token("plate"));
+        for name in ["label-2", "label-3", "accent-text"] {
+            let text = rgb(token(name));
+            for (what, ground) in [
+                ("the darkest glass", floor),
+                ("paper", paper),
+                ("a plate", plate),
+            ] {
+                let bare = contrast(text, ground);
+                assert!(bare >= 4.5, "{name} on {what}: {bare:.2}:1");
+                for wash in ["fill-1", "fill-2"] {
+                    let c = contrast(text, over(ground, token(wash)));
+                    assert!(c >= 4.5, "{name} on {wash} over {what}: {c:.2}:1");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_reads_on_every_wash() {
+        let floor = glass_floor();
+        let ink = rgb(token("label"));
+        for wash in ["fill-1", "fill-2", "fill-3", "fill-4", "accent-wash"] {
+            let c = contrast(ink, over(floor, token(wash)));
+            assert!(c >= 7.0, "ink on {wash}: {c:.2}:1");
+        }
+        // The clip (danger) is text too, on bare glass and the two quiet
+        // washes a danger button rests on.
+        let danger = rgb(token("danger"));
+        for wash in ["fill-1", "fill-2"] {
+            let c = contrast(danger, over(floor, token(wash)));
+            assert!(c >= 4.5, "danger on {wash}: {c:.2}:1");
+        }
+    }
+
+    #[test]
+    fn the_stronger_slate_is_the_darker_one() {
+        let paper = rgb(token("base"));
+        let two = contrast(rgb(token("label-2")), paper);
+        let three = contrast(rgb(token("label-3")), paper);
+        assert!(two > three, "label-2 {two:.2} against label-3 {three:.2}");
+        // Still slate, not ink: the steps of the hierarchy stay apart.
+        let ink = contrast(rgb(token("label")), paper);
+        assert!(ink - two > 4.0, "ink {ink:.2} against label-2 {two:.2}");
+    }
+
+    #[test]
+    fn the_focus_ring_stands_out_from_paper_and_glass() {
+        let ring = rgb(token("focus-ring"));
+        for ground in [rgb(token("base")), rgb(token("plate")), glass_floor()] {
+            assert!(contrast(ring, ground) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn every_colour_token_has_a_contrast_theme_value() {
+        // A token with no "high-contrast ?" arm would stay paper's under a
+        // contrast theme. ink only tints shadows, which are off then.
+        let missing: Vec<&str> = THEME
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| {
+                l.starts_with("out property <color>") || l.starts_with("out property <brush>")
+            })
+            .filter(|l| !l.contains("high-contrast ?"))
+            .filter(|l| {
+                !["ink:", "edge:", "disabled:"]
+                    .iter()
+                    .any(|own| l.contains(&format!("> {own}")))
+            })
+            .collect();
+        assert!(missing.is_empty(), "no contrast theme value: {missing:#?}");
+    }
 }

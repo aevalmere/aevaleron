@@ -558,7 +558,20 @@ pub fn setup(app: &AppHandle) {
         pill::prepare(app);
     }
     wake::init(app);
-    refresh(&s);
+    // As `refresh`, except that the model is not loaded in the app's first
+    // seconds: a little later and at low priority, or by the first words.
+    whisper::pin(s.dictation || s.wake);
+    if s.dictation || s.wake {
+        engine::warm_later(&s);
+    }
+    engine::upgrade(&s);
+    wake::apply(&s);
+}
+
+/// The agents lane's card is on screen, or gone: while it is up the
+/// keyboard hook is wanted even with dictation off, for Alt+Tab.
+pub fn card_shown(shown: bool) {
+    ptt::need(ptt::Why::Card, shown);
 }
 
 #[cfg(test)]

@@ -396,13 +396,13 @@ fn tray_data(cx: &Cx) {
     let update = json!({ "status": "ready", "version": "9.9.9" });
     let ready = labels(&update, false);
     let base = [
-        "Ask or do…",
+        "Open the bar…",
         "Ask about an area…",
         // region-text lane
         "Copy text from screen…",
-        "Do a task…",
+        "Open the bar for a task…",
         "-",
-        "Hide the overlay",
+        "Hide Aevaleron",
         "New conversation",
         "Close all answer windows",
         "History…",

@@ -1,9 +1,25 @@
-// The controls Settings and History draw with (lane native-ui): plain and
-// borderless, on the Theme palette. Every one is controlled: it shows what
-// it is given and reports a change; the page decides.
+// The controls Settings draws with (lane L7): plain and borderless, on the
+// Theme palette, over the window's glass. Every one is controlled: it shows
+// what it is given and reports a change; the page decides.
+//
+// Keyboard: Tab reaches every control and a ring shows where it is. Space
+// or Enter presses; the arrows move through a radio list, a segment or a
+// slider. A click never takes focus, so the ring is the keyboard's alone.
+// A control that takes focus asks the window to scroll it into view
+// (SettingsState.reveal).
 
-import { Theme, Glyph, Button } from "theme.slint";
+import { Theme, Motion, Glyph, FocusRing, Button as ThemeButton } from "theme.slint";
 import { SettingsState, SetChoice, SetComboRow, SetComboView } from "settings-state.slint";
+
+// The shared button, which also scrolls itself into view when Tab lands
+// on it.
+export component Button inherits ThemeButton {
+    changed has-focus => {
+        if (self.has-focus) {
+            SettingsState.reveal(self.absolute-position.y, self.height);
+        }
+    }
+}
 
 // A page title and its lede.
 export component PageTitle inherits VerticalLayout {
@@ -11,12 +27,15 @@ export component PageTitle inherits VerticalLayout {
     in property <string> lede;
     padding-top: Theme.sp-5;
     padding-bottom: Theme.sp-2;
-    spacing: Theme.sp-1;
+    padding-left: Theme.sp-3;
+    padding-right: Theme.sp-3;
+    spacing: Theme.sp-2;
     Text {
         text: root.text;
         font-size: Theme.page;
         font-weight: 600;
         color: Theme.label;
+        accessible-role: none;
     }
     if root.lede != "": Text {
         text: root.lede;
@@ -26,9 +45,45 @@ export component PageTitle inherits VerticalLayout {
     }
 }
 
-// A group of rows on a plate.
+// A heading over a group of rows inside a page. flush: it starts at the
+// edge (inside a row that opens), not in line with the rows' text.
+export component SectionTitle inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> flush;
+    padding-left: root.flush ? 0px : Theme.sp-3;
+    padding-top: Theme.sp-2;
+    Text {
+        text: root.text;
+        font-size: Theme.caption;
+        font-weight: 600;
+        color: Theme.label-2;
+        vertical-alignment: bottom;
+    }
+}
+
+// A note between the rows of a group, in line with their text.
+export component RowNote inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> tone;
+    in property <bool> big;
+    padding-left: Theme.sp-3;
+    padding-right: Theme.sp-3;
+    padding-top: Theme.sp-1;
+    padding-bottom: Theme.sp-2;
+    Text {
+        text: root.text;
+        font-size: root.big ? Theme.row : Theme.meta;
+        color: root.tone == "danger" || root.tone == "warn" ? Theme.danger : root.big ? Theme.label-2 : Theme.label-3;
+        wrap: word-wrap;
+    }
+}
+
+// A group of rows on a plate: a wash of paper over the glass, no outline.
+// Under a contrast theme it is the window's own colour with an edge.
 export component Group inherits Rectangle {
-    background: Theme.plate;
+    background: Theme.group;
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
     border-radius: Theme.r-plate;
     VerticalLayout {
         padding: Theme.sp-1;
@@ -40,21 +95,43 @@ export component Group inherits Rectangle {
 // A paragraph: a note, a status line (empty takes no space), or an error.
 export component Note inherits Text {
     in property <string> tone;
-    font-size: Theme.caption;
+    font-size: Theme.meta;
     color: tone == "danger" ? Theme.danger : tone == "warn" ? Theme.danger : Theme.label-3;
     wrap: word-wrap;
 }
 
-// A switch: the knob slides across a 40 x 22 track.
+// A switch: the knob slides across a 40 x 24 track.
 export component Switch inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
+    in property <string> label;
     callback toggled(bool);
+    out property <bool> has-focus: sw-fs.has-focus;
     width: 40px;
-    height: 22px;
+    height: 24px;
     border-radius: self.height / 2;
     background: !root.enabled ? Theme.fill-1 : root.checked ? Theme.accent : Theme.fill-3;
-    animate background { duration: Theme.fast; }
+    // A wash on paper has no shape under a contrast theme: an edge then.
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.toggled(!root.checked);
+        }
+    }
+
+    changed has-focus => {
+        if (self.has-focus) {
+            SettingsState.reveal(self.absolute-position.y, self.height);
+        }
+    }
 
     Rectangle {
         width: parent.height - 6px;
@@ -62,20 +139,49 @@ export component Switch inherits Rectangle {
         y: 3px;
         x: root.checked ? parent.width - self.width - 3px : 3px;
         border-radius: self.width / 2;
-        background: root.checked ? Theme.on-accent : Theme.label-2;
-        animate x { duration: Theme.fast; }
+        background: !root.enabled ? Theme.label-3 : root.checked ? Theme.on-accent : Theme.raised;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: root.enabled ? Theme.shadow-soft : transparent;
+        animate x { duration: Theme.reduced-motion ? 0ms : Theme.fast; easing: Motion.ease-out; }
     }
 
+    FocusRing {
+        on: root.enabled && sw-fs.has-focus;
+        radius: root.border-radius;
+    }
+
+    // The press area: the track, or Theme.target when that is smaller (a
+    // bare switch is 40 x 24).
     TouchArea {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: max(root.width, Theme.target);
+        height: max(root.height, Theme.target);
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
             root.toggled(!root.checked);
         }
     }
+
+    sw-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
 }
 
-// A line with a switch at its end; the whole line flips it.
+// A line with a switch at its end; the whole line flips it. says is the
+// quiet line under the name.
 export component SwitchRow inherits Rectangle {
     in property <string> text;
     in property <string> says;
@@ -83,10 +189,14 @@ export component SwitchRow inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
     in property <length> indent: 0px;
+    // inset: inside a row that opens, whose body already keeps the
+    // margin; the text lines up with what is around it.
+    in property <bool> inset;
     callback toggled(bool);
-    min-height: 48px * Theme.text-scale;
+    min-height: (root.inset ? 44px : 52px) * Theme.text-scale;
     border-radius: Theme.r-row;
-    background: row-touch.has-hover && root.enabled ? Theme.fill-1 : transparent;
+    background: row-touch.has-hover && root.enabled && !root.inset ? Theme.fill-1 : transparent;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
 
     row-touch := TouchArea {
         enabled: root.enabled;
@@ -97,11 +207,11 @@ export component SwitchRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: Theme.sp-3 + root.indent;
-        padding-right: Theme.sp-3;
-        padding-top: Theme.sp-2;
-        padding-bottom: Theme.sp-2;
-        spacing: Theme.sp-3;
+        padding-left: root.inset ? 0px : Theme.sp-3 + root.indent;
+        padding-right: root.inset ? 0px : Theme.sp-3;
+        padding-top: root.inset ? 0px : Theme.sp-2;
+        padding-bottom: root.inset ? 0px : Theme.sp-2;
+        spacing: Theme.sp-4;
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
@@ -111,17 +221,21 @@ export component SwitchRow inherits Rectangle {
                 font-size: Theme.row;
                 color: root.enabled ? Theme.label : Theme.label-3;
                 wrap: word-wrap;
+                accessible-role: none;
             }
             if root.says != "": Text {
                 text: root.says;
                 font-size: Theme.meta;
-                color: root.says-error ? Theme.danger : Theme.label-3;
+                // Under the pointer the row is a wash, where the quiet
+                // tone falls short of the text floor: ink then.
+                color: root.says-error ? Theme.danger : row-touch.has-hover && root.enabled && !root.inset ? Theme.label : Theme.label-3;
                 wrap: word-wrap;
             }
         }
         VerticalLayout {
             alignment: center;
             Switch {
+                label: root.text;
                 checked: root.checked;
                 enabled: root.enabled;
                 toggled(v) => {
@@ -133,15 +247,51 @@ export component SwitchRow inherits Rectangle {
 }
 
 // One option of a radio group: a ring, the name, a note under it.
-export component ChoiceOption inherits Rectangle {
+component ChoiceOption inherits Rectangle {
     in property <string> name;
     in property <string> note;
     in property <bool> checked;
     in property <bool> enabled: true;
+    // The list wants the keyboard here (an arrow came this way).
+    in property <bool> wanted;
     callback clicked();
+    callback focused(bool);
+    callback step(int);
     min-height: 48px * Theme.text-scale;
     border-radius: Theme.r-row;
     background: root.checked ? Theme.fill-2 : opt-touch.has-hover && root.enabled ? Theme.fill-1 : transparent;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: radio-button;
+    accessible-label: root.name;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    property <bool> has-focus: opt-fs.has-focus;
+    changed has-focus => {
+        root.focused(self.has-focus);
+        if (self.has-focus) {
+            SettingsState.reveal(self.absolute-position.y, self.height);
+        }
+    }
+    changed wanted => {
+        if (self.wanted && !opt-fs.has-focus) {
+            opt-fs.focus();
+        }
+    }
+    // The list was rebuilt under the keyboard (the choice was saved): the
+    // new row takes the keyboard back.
+    init => {
+        if (self.wanted) {
+            opt-fs.focus();
+        }
+    }
 
     opt-touch := TouchArea {
         enabled: root.enabled;
@@ -168,7 +318,7 @@ export component ChoiceOption inherits Rectangle {
                     width: root.checked ? 8px : 12px;
                     height: self.width;
                     border-radius: self.width / 2;
-                    background: root.checked ? Theme.on-accent : Theme.plate;
+                    background: root.checked ? Theme.on-accent : Theme.raised;
                 }
             }
         }
@@ -182,104 +332,282 @@ export component ChoiceOption inherits Rectangle {
                 font-weight: root.checked ? 600 : 400;
                 color: root.enabled ? Theme.label : Theme.label-3;
                 wrap: word-wrap;
+                accessible-role: none;
             }
             if root.note != "": Text {
                 text: root.note;
                 font-size: Theme.meta;
-                color: Theme.label-3;
+                // The chosen option is a wash: ink on it, not slate.
+                color: root.checked ? Theme.label : Theme.label-3;
                 wrap: word-wrap;
             }
         }
     }
-}
 
-// A radio group from a model; `group` names it to the page.
-export component ChoiceList inherits VerticalLayout {
-    in property <string> group;
-    in property <[SetChoice]> choices;
-    spacing: 2px;
-    for c in root.choices: ChoiceOption {
-        name: c.name;
-        note: c.note;
-        checked: c.checked;
-        enabled: c.enabled;
-        clicked => {
-            SettingsState.act(root.group, c.id);
+    FocusRing {
+        on: root.enabled && opt-fs.has-focus;
+        radius: root.border-radius;
+    }
+
+    opt-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            if (e.text == Key.DownArrow || e.text == Key.RightArrow) {
+                root.step(1);
+                return accept;
+            }
+            if (e.text == Key.UpArrow || e.text == Key.LeftArrow) {
+                root.step(-1);
+                return accept;
+            }
+            return reject;
         }
     }
 }
 
-// A segmented control: one capsule per choice.
-export component Segments inherits HorizontalLayout {
+// A radio group from a model; group names it to the page, which hears
+// act(group, id). Up and Down move the choice and the keyboard with it.
+export component ChoiceList inherits VerticalLayout {
     in property <string> group;
     in property <[SetChoice]> choices;
-    spacing: Theme.sp-1;
-    alignment: start;
-    for c in root.choices: Rectangle {
-        height: 32px * Theme.text-scale;
-        min-width: seg-text.preferred-width + 2 * Theme.sp-4;
-        border-radius: self.height / 2;
-        background: c.checked ? Theme.accent-wash : seg-touch.has-hover ? Theme.fill-2 : Theme.fill-1;
-        seg-text := Text {
-            text: c.name;
-            font-size: Theme.row;
-            font-weight: c.checked ? 600 : 400;
-            color: c.checked ? Theme.accent-text : Theme.label;
-            vertical-alignment: center;
-            horizontal-alignment: center;
+    property <int> want: -1;
+    spacing: 2px;
+    for c[i] in root.choices: ChoiceOption {
+        name: c.name;
+        note: c.note;
+        checked: c.checked;
+        enabled: c.enabled;
+        wanted: root.want == i;
+        clicked => {
+            SettingsState.act(root.group, c.id);
         }
-        seg-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => {
-                SettingsState.act(root.group, c.id);
+        focused(on) => {
+            if (on) {
+                root.want = i;
+            } else if (root.want == i) {
+                root.want = -1;
+            }
+        }
+        step(d) => {
+            if (i + d >= 0 && i + d < root.choices.length) {
+                root.want = i + d;
+                SettingsState.act(root.group, root.choices[i + d].id);
             }
         }
     }
 }
 
-// A slider from `minimum` to `maximum` in steps of `step`. It reports
-// where the pointer puts it while dragged, and the value let go on.
+// One capsule of a segmented control.
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <bool> wanted;
+    callback clicked();
+    callback focused(bool);
+    callback step(int);
+    height: Theme.target * Theme.text-scale;
+    // Roomy when there is room; in a narrow window the padding gives first.
+    min-width: seg-text.preferred-width + 2 * Theme.sp-2;
+    preferred-width: seg-text.preferred-width + 2 * Theme.sp-3;
+    horizontal-stretch: 0;
+    border-radius: self.height / 2;
+    background: root.checked ? Theme.accent-wash : seg-touch.pressed ? Theme.fill-3 : seg-touch.has-hover ? Theme.fill-2 : Theme.fill-1;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    property <bool> has-focus: seg-fs.has-focus;
+    changed has-focus => {
+        root.focused(self.has-focus);
+        if (self.has-focus) {
+            SettingsState.reveal(self.absolute-position.y, self.height);
+        }
+    }
+    changed wanted => {
+        if (self.wanted && !seg-fs.has-focus) {
+            seg-fs.focus();
+        }
+    }
+    init => {
+        if (self.wanted) {
+            seg-fs.focus();
+        }
+    }
+
+    seg-text := Text {
+        text: root.text;
+        font-size: Theme.row;
+        font-weight: root.checked ? 600 : 400;
+        color: !root.enabled ? Theme.label-3 : Theme.label;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+
+    FocusRing {
+        on: seg-fs.has-focus;
+        radius: root.border-radius;
+    }
+
+    seg-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    seg-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            if (e.text == Key.RightArrow || e.text == Key.DownArrow) {
+                root.step(1);
+                return accept;
+            }
+            if (e.text == Key.LeftArrow || e.text == Key.UpArrow) {
+                root.step(-1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// A segmented control: one capsule per choice. Left and Right move the
+// choice and the keyboard with it.
+export component Segments inherits HorizontalLayout {
+    in property <string> group;
+    in property <[SetChoice]> choices;
+    in property <bool> enabled: true;
+    property <int> want: -1;
+    spacing: Theme.sp-1;
+    for c[i] in root.choices: Segment {
+        text: c.name;
+        checked: c.checked;
+        enabled: root.enabled;
+        wanted: root.want == i;
+        clicked => {
+            SettingsState.act(root.group, c.id);
+        }
+        focused(on) => {
+            if (on) {
+                root.want = i;
+            } else if (root.want == i) {
+                root.want = -1;
+            }
+        }
+        step(d) => {
+            if (i + d >= 0 && i + d < root.choices.length) {
+                root.want = i + d;
+                SettingsState.act(root.group, root.choices[i + d].id);
+            }
+        }
+    }
+    // Takes what is left, so the segments keep to the left.
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+}
+
+// A slider from minimum to maximum in steps of step. It reports where the
+// pointer puts it while dragged, and the value let go on. The arrows move
+// it one step, Home and End to its ends.
 export component Slider inherits Rectangle {
     in property <float> value;
     in property <float> minimum: 0;
     in property <float> maximum: 1;
     in property <float> step: 1;
     in property <bool> enabled: true;
+    in property <string> label;
     callback moved(float);
     callback released(float);
-    height: 28px;
+    out property <bool> has-focus: sl-fs.has-focus;
+    height: Theme.target;
     property <float> k: max(0, min(1, (root.value - root.minimum) / (root.maximum - root.minimum)));
 
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+
+    changed has-focus => {
+        if (self.has-focus) {
+            SettingsState.reveal(self.absolute-position.y, self.height);
+        }
+    }
+
     function at(px: length) -> float {
-        let f = max(0, min(1, (px - 9px) / max(1px, root.width - 18px)));
+        let f = max(0, min(1, (px - 10px) / max(1px, root.width - 20px)));
         return root.minimum + round((root.maximum - root.minimum) * f / root.step) * root.step;
     }
 
+    function nudge(by: float) {
+        let v = max(root.minimum, min(root.maximum, root.value + by));
+        root.moved(v);
+        root.released(v);
+    }
+
     Rectangle {
-        x: 9px;
+        x: 10px;
         y: (parent.height - self.height) / 2;
-        width: parent.width - 18px;
+        width: parent.width - 20px;
         height: 4px;
         border-radius: 2px;
         background: Theme.fill-3;
     }
 
     Rectangle {
-        x: 9px;
+        x: 10px;
         y: (parent.height - self.height) / 2;
-        width: (parent.width - 18px) * root.k;
+        width: (parent.width - 20px) * root.k;
         height: 4px;
         border-radius: 2px;
         background: root.enabled ? Theme.accent : Theme.label-3;
     }
 
-    Rectangle {
-        x: (parent.width - 18px) * root.k;
+    knob := Rectangle {
+        x: (parent.width - 20px) * root.k;
         y: (parent.height - self.height) / 2;
-        width: 18px;
-        height: 18px;
-        border-radius: 9px;
-        background: root.enabled ? Theme.accent : Theme.label-3;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.enabled ? Theme.raised : Theme.label-3;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: Theme.shadow;
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: root.enabled ? Theme.accent : Theme.label-3;
+        }
+        FocusRing {
+            on: root.enabled && sl-fs.has-focus;
+            radius: 10px;
+        }
     }
 
     slide-touch := TouchArea {
@@ -299,6 +627,102 @@ export component Slider inherits Rectangle {
             }
         }
     }
+
+    sl-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) {
+                root.nudge(root.step);
+                return accept;
+            }
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) {
+                root.nudge(-root.step);
+                return accept;
+            }
+            if (e.text == Key.Home) {
+                root.nudge(root.minimum - root.value);
+                return accept;
+            }
+            if (e.text == Key.End) {
+                root.nudge(root.maximum - root.value);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// The glass slider: 0 to 1 with named stops marked under the track. A
+// value that lands near a stop takes the stop. The arrows go from stop to
+// stop.
+export component StopSlider inherits VerticalLayout {
+    in property <float> value;
+    in property <[string]> stops;
+    in property <string> label;
+    callback moved(float);
+    callback released(float);
+    spacing: Theme.sp-1;
+    property <int> last: max(1, root.stops.length - 1);
+    // The stop a value is on, to the nearest.
+    property <int> near: round(root.value * root.last);
+
+    function snapped(v: float) -> float {
+        let s = round(v * root.last) / root.last;
+        return abs(v - s) < 0.045 ? s : round(v * 100) / 100;
+    }
+
+    Slider {
+        label: root.label;
+        value: root.value;
+        minimum: 0;
+        maximum: 1;
+        step: 1.0 / root.last;
+        moved(v) => {
+            root.moved(v);
+        }
+        released(v) => {
+            root.released(v);
+        }
+        // The pointer moves freely and is caught near a stop; this layer
+        // sits over the slider's own, which keeps the keys.
+        TouchArea {
+            mouse-cursor: pointer;
+            function at(px: length) -> float {
+                return root.snapped(max(0, min(1, (px - 10px) / max(1px, self.width - 20px))));
+            }
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    root.moved(self.at(self.mouse-x));
+                }
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                    root.released(self.at(self.mouse-x));
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.moved(self.at(self.mouse-x));
+                }
+            }
+        }
+    }
+    // The stops' names, each centred under its place on the track.
+    Rectangle {
+        height: 18px * Theme.text-scale;
+        for s[i] in root.stops: Text {
+            property <length> at: 10px + (parent.width - 20px) * i / root.last;
+            text: s;
+            font-size: Theme.meta;
+            font-weight: root.near == i ? 600 : 400;
+            color: root.near == i ? Theme.label : Theme.label-3;
+            x: i == 0 ? 0px : i == root.last ? parent.width - self.width : self.at - self.width / 2;
+            width: self.preferred-width;
+            height: parent.height;
+            vertical-alignment: center;
+        }
+    }
 }
 
 // A thin progress bar, 0 to 1.
@@ -316,12 +740,19 @@ export component Progress inherits Rectangle {
     }
 }
 
-// A one-line field with a placeholder; Enter is `accepted`.
+// A one-line field with a placeholder; Enter is accepted.
 export component TextField inherits Rectangle {
+    // What the field is for, read out by a screen reader (the placeholder
+    // is only an example, and goes once something is typed).
+    in property <string> label;
     in property <string> placeholder;
     in property <bool> password;
     in property <bool> enabled: true;
     in property <bool> mono;
+    // quiet: a field that takes the keyboard by itself when its list opens
+    // (a filter, a search). The caret says where typing goes; a ring that
+    // is always there reads as an outline round the field.
+    in property <bool> quiet;
     in-out property <string> text <=> input.text;
     out property <bool> focused: input.has-focus;
     callback edited(string);
@@ -335,22 +766,36 @@ export component TextField inherits Rectangle {
         input.text = t;
     }
 
+    changed focused => {
+        if (self.focused) {
+            SettingsState.reveal(self.absolute-position.y, self.height);
+        }
+    }
+
     horizontal-stretch: 1;
     height: 36px * Theme.text-scale;
     border-radius: Theme.r-row;
-    background: input.has-focus ? Theme.fill-2 : Theme.fill-1;
+    // The same quiet wash with and without the keyboard, so the
+    // placeholder keeps its contrast; the ring and the caret show focus.
+    background: Theme.fill-1;
+    // Under a contrast theme the wash is not a shape: an edge then.
+    border-width: Theme.edge-width;
+    border-color: Theme.edge;
 
     Text {
-        x: Theme.sp-3;
-        width: parent.width - 2 * Theme.sp-3;
+        // Past the caret, with a gap: the caret stands at the field's
+        // start while it is empty and must not run into the first letter.
+        x: Theme.sp-3 + 6px;
+        width: parent.width - 2 * Theme.sp-3 - 6px;
         height: parent.height;
         visible: input.text == "";
         text: root.placeholder;
         font-size: Theme.row;
         font-family: root.mono ? Theme.mono : Theme.font;
-        color: Theme.label-3;
+        color: Theme.label-2;
         vertical-alignment: center;
         overflow: elide;
+        accessible-role: none;
     }
 
     input := TextInput {
@@ -365,6 +810,8 @@ export component TextField inherits Rectangle {
         color: root.enabled ? Theme.label : Theme.label-3;
         selection-background-color: Theme.selection;
         vertical-alignment: center;
+        accessible-label: root.label != "" ? root.label : root.placeholder;
+        accessible-placeholder-text: root.placeholder;
         edited => {
             root.edited(self.text);
         }
@@ -372,25 +819,57 @@ export component TextField inherits Rectangle {
             root.accepted(self.text);
         }
     }
+
+    FocusRing {
+        on: input.has-focus && !root.quiet;
+        radius: root.border-radius;
+        soft: true;
+    }
 }
 
-// A link-styled button: the accent text, a fill on hover.
+// A quiet button: the accent words, a fill on hover and while pressed.
 export component TextButton inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     in property <bool> danger;
     callback clicked();
-    min-width: tb-label.preferred-width + 2 * Theme.sp-2;
-    height: 32px * Theme.text-scale;
-    border-radius: Theme.r-row;
-    background: tb-touch.has-hover && root.enabled ? Theme.fill-1 : transparent;
+    out property <bool> has-focus: tb-fs.has-focus;
+    min-width: tb-label.preferred-width + 2 * Theme.sp-3;
+    height: Theme.target * Theme.text-scale;
+    border-radius: self.height / 2;
+    background: !root.enabled ? transparent : tb-touch.pressed ? Theme.fill-3 : tb-touch.has-hover ? Theme.fill-2 : transparent;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    changed has-focus => {
+        if (self.has-focus) {
+            SettingsState.reveal(self.absolute-position.y, self.height);
+        }
+    }
+
     tb-label := Text {
         text: root.text;
         font-size: Theme.row;
+        font-weight: 600;
         color: !root.enabled ? Theme.label-3 : root.danger ? Theme.danger : Theme.accent-text;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
     }
+
+    FocusRing {
+        on: root.enabled && tb-fs.has-focus;
+        radius: root.border-radius;
+    }
+
     tb-touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
@@ -398,67 +877,163 @@ export component TextButton inherits Rectangle {
             root.clicked();
         }
     }
+
+    tb-fs := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 }
 
 // A keycap.
-export component Key inherits Rectangle {
+export component KeyCap inherits Rectangle {
     in property <string> text;
     in property <bool> empty;
     in property <bool> live;
-    height: 26px * Theme.text-scale;
+    height: 28px * Theme.text-scale;
     min-width: key-text.preferred-width + 2 * Theme.sp-2;
     border-radius: Theme.r-key;
     background: root.live ? Theme.accent-wash : Theme.fill-2;
     key-text := Text {
         text: root.text;
-        font-size: Theme.caption;
+        font-size: Theme.meta;
         font-family: Theme.mono;
-        color: root.empty ? Theme.label-3 : root.live ? Theme.accent-text : Theme.label;
+        // Ink in every state: the cap is a wash, where slate falls short.
+        color: Theme.label;
+        font-weight: root.live ? 600 : 400;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 }
 
-// A row that opens: the title and its value on one line, the controls
-// below while it is the open one. One row is open at a time.
+// A row that opens. Its face carries the title, the current value and,
+// with has-switch, the switch itself; what opens underneath holds only
+// the extras. One row is open at a time.
+//
+// The body exists only while the row is open (alive stays true for the
+// 120 ms it takes to close), so a page writes:
+//
+//     row := Disclosure {
+//         rid: "sec-x"; title: "..."; summary: "...";
+//         if row.alive: VerticalLayout { ... }
+//     }
 export component Disclosure inherits Rectangle {
     in property <string> rid;
     in property <string> title;
+    in property <string> note;
     in property <string> summary;
-    property <bool> open: SettingsState.open-row == root.rid;
+    in property <bool> has-switch;
+    in property <bool> checked;
+    in property <bool> switch-enabled: true;
+    callback toggled(bool);
+    // standalone: the row keeps its own open state (own-open) beside the
+    // one open row, for a row that holds rows which open themselves.
+    in property <bool> standalone;
+    in-out property <bool> own-open;
+    out property <bool> open: root.standalone ? root.own-open : SettingsState.open-row == root.rid;
+    out property <bool> alive: false;
     border-radius: Theme.r-row;
 
+    function flip() {
+        SettingsState.combo-open = "";
+        if (root.standalone) {
+            root.own-open = !root.own-open;
+        } else {
+            SettingsState.open-row = root.open ? "" : root.rid;
+        }
+    }
+
+    changed open => {
+        if (self.open) {
+            self.alive = true;
+        }
+    }
+    init => {
+        self.alive = self.open;
+    }
+
+    // Closed, the body goes once it has folded away.
+    Timer {
+        interval: Theme.fast + 30ms;
+        running: !root.open && root.alive;
+        triggered => {
+            root.alive = false;
+        }
+    }
+
     VerticalLayout {
-        Rectangle {
-            min-height: 48px * Theme.text-scale;
+        head := Rectangle {
+            min-height: 52px * Theme.text-scale;
             border-radius: Theme.r-row;
             background: head-touch.has-hover ? Theme.fill-1 : transparent;
+            animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+            accessible-role: button;
+            accessible-label: root.title;
+            accessible-expandable: true;
+            accessible-expanded: root.open;
+            accessible-action-default => {
+                root.flip();
+            }
+
             head-touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => {
-                    SettingsState.combo-open = "";
-                    SettingsState.open-row = root.open ? "" : root.rid;
+                    root.flip();
                 }
             }
             HorizontalLayout {
                 padding-left: Theme.sp-3;
                 padding-right: Theme.sp-3;
+                padding-top: Theme.sp-2;
+                padding-bottom: Theme.sp-2;
                 spacing: Theme.sp-3;
-                Text {
-                    text: root.title;
-                    font-size: Theme.row;
-                    font-weight: 600;
-                    color: Theme.label;
-                    vertical-alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    horizontal-stretch: root.note != "" ? 1 : 0;
+                    Text {
+                        text: root.title;
+                        font-size: Theme.row;
+                        color: Theme.label;
+                        wrap: root.note != "" ? word-wrap : no-wrap;
+                        accessible-role: none;
+                    }
+                    if root.note != "": Text {
+                        text: root.note;
+                        font-size: Theme.meta;
+                        // Ink on the hovered head's wash, as in SwitchRow.
+                        color: head-touch.has-hover ? Theme.label : Theme.label-3;
+                        wrap: word-wrap;
+                    }
                 }
                 Text {
                     text: root.summary;
-                    horizontal-stretch: 1;
+                    horizontal-stretch: root.note != "" ? 0 : 1;
                     horizontal-alignment: right;
                     overflow: elide;
                     font-size: Theme.row;
-                    color: Theme.label-2;
+                    color: head-touch.has-hover ? Theme.label : Theme.label-2;
                     vertical-alignment: center;
+                }
+                if root.has-switch: VerticalLayout {
+                    alignment: center;
+                    Switch {
+                        label: root.title;
+                        checked: root.checked;
+                        enabled: root.switch-enabled;
+                        toggled(v) => {
+                            root.toggled(v);
+                        }
+                    }
                 }
                 Text {
                     text: root.open ? Glyph.up : Glyph.down;
@@ -466,15 +1041,47 @@ export component Disclosure inherits Rectangle {
                     font-size: 10px * Theme.text-scale;
                     color: Theme.label-3;
                     vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            FocusRing {
+                on: head-fs.has-focus;
+                radius: Theme.r-row;
+            }
+            head-fs := FocusScope {
+                x: 0;
+                width: 0;
+                focus-on-click: false;
+                changed has-focus => {
+                    if (self.has-focus) {
+                        SettingsState.reveal(head.absolute-position.y, head.height);
+                    }
+                }
+                key-pressed(e) => {
+                    if (e.text == Key.Space || e.text == Key.Return) {
+                        root.flip();
+                        return accept;
+                    }
+                    if (e.text == Key.RightArrow && !root.open) {
+                        root.flip();
+                        return accept;
+                    }
+                    if (e.text == Key.LeftArrow && root.open) {
+                        root.flip();
+                        return accept;
+                    }
+                    return reject;
                 }
             }
         }
         Rectangle {
             clip: true;
             height: root.open ? body.preferred-height : 0px;
+            animate height { duration: Theme.reduced-motion ? 0ms : Theme.fast; easing: Motion.ease-out; }
             body := VerticalLayout {
                 padding-left: Theme.sp-3;
                 padding-right: Theme.sp-3;
+                padding-top: Theme.sp-1;
                 padding-bottom: Theme.sp-4;
                 spacing: Theme.sp-3;
                 @children
@@ -490,15 +1097,14 @@ export component StaticRow inherits VerticalLayout {
     in property <string> note;
     padding-left: Theme.sp-3;
     padding-right: Theme.sp-3;
-    padding-top: Theme.sp-3;
-    padding-bottom: Theme.sp-3;
+    padding-top: Theme.sp-4;
+    padding-bottom: Theme.sp-4;
     spacing: Theme.sp-1;
     HorizontalLayout {
         spacing: Theme.sp-3;
         Text {
             text: root.title;
             font-size: Theme.row;
-            font-weight: 600;
             color: Theme.label;
         }
         Text {
@@ -514,148 +1120,329 @@ export component StaticRow inherits VerticalLayout {
     }
 }
 
-// A row with a value and one button that says what it does.
-export component ActionRow inherits Rectangle {
+// A row with a title, a note under it, and whatever control the page puts
+// at its end (a button, a keycap, a value).
+export component FaceRow inherits Rectangle {
     in property <string> title;
-    in property <string> summary;
-    in property <string> button;
-    callback clicked();
-    min-height: 48px * Theme.text-scale;
+    in property <string> note;
+    in property <bool> note-danger;
+    min-height: 52px * Theme.text-scale;
     HorizontalLayout {
         padding-left: Theme.sp-3;
-        padding-right: Theme.sp-2;
+        padding-right: Theme.sp-3;
+        padding-top: Theme.sp-2;
+        padding-bottom: Theme.sp-2;
         spacing: Theme.sp-3;
-        Text {
-            text: root.title;
-            font-size: Theme.row;
-            font-weight: 600;
-            color: Theme.label;
-            vertical-alignment: center;
-        }
-        Text {
-            text: root.summary;
-            horizontal-stretch: 1;
-            horizontal-alignment: right;
-            overflow: elide;
-            font-size: Theme.row;
-            color: Theme.label-2;
-            vertical-alignment: center;
-        }
         VerticalLayout {
             alignment: center;
-            Button {
-                text: root.button;
-                clicked => {
-                    root.clicked();
-                }
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: Theme.row;
+                color: Theme.label;
+                wrap: word-wrap;
+            }
+            if root.note != "": Text {
+                text: root.note;
+                font-size: Theme.meta;
+                color: root.note-danger ? Theme.danger : Theme.label-3;
+                wrap: word-wrap;
+            }
+        }
+        @children
+    }
+}
+
+// A row whose control needs the whole width: the title and a note, then
+// the control underneath (a segment, a slider).
+export component StackRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    padding-left: Theme.sp-3;
+    padding-right: Theme.sp-3;
+    padding-top: Theme.sp-3;
+    padding-bottom: Theme.sp-3;
+    spacing: Theme.sp-2;
+    Text {
+        text: root.title;
+        font-size: Theme.row;
+        color: Theme.label;
+        wrap: word-wrap;
+    }
+    @children
+    if root.note != "": Note {
+        text: root.note;
+    }
+}
+
+// A row with a value and one button that says what it does.
+export component ActionRow inherits FaceRow {
+    in property <string> summary;
+    in property <string> button;
+    in property <bool> enabled: true;
+    callback clicked();
+    Text {
+        text: root.summary;
+        horizontal-alignment: right;
+        overflow: elide;
+        font-size: Theme.row;
+        color: Theme.label-2;
+        vertical-alignment: center;
+    }
+    VerticalLayout {
+        alignment: center;
+        Button {
+            text: root.button;
+            enabled: root.enabled;
+            clicked => {
+                root.clicked();
             }
         }
     }
 }
 
-// The list under an open picker. It keeps the marked option in view.
+// One option in an open list: its name, a quiet line, a check when chosen.
+export component ListOption inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <string> trailing;
+    in property <bool> checked;
+    in property <bool> marked;
+    callback clicked();
+    height: 44px * Theme.text-scale;
+    border-radius: Theme.r-row;
+    background: opt-touch.pressed ? Theme.fill-3 : root.marked || opt-touch.has-hover ? Theme.fill-2 : transparent;
+
+    accessible-role: list-item;
+    accessible-label: root.name;
+    accessible-item-selected: root.checked;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    opt-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    HorizontalLayout {
+        padding-left: Theme.sp-3;
+        padding-right: Theme.sp-3;
+        spacing: Theme.sp-2;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.name;
+                font-size: Theme.row;
+                color: Theme.label;
+                overflow: elide;
+                accessible-role: none;
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                font-size: Theme.meta;
+                // On the marked or hovered row's wash: ink, not slate.
+                color: root.marked || opt-touch.has-hover ? Theme.label : Theme.label-3;
+                overflow: elide;
+            }
+        }
+        if root.trailing != "": Text {
+            text: root.trailing;
+            font-size: Theme.meta;
+            color: root.marked || opt-touch.has-hover ? Theme.label : Theme.label-3;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.checked ? Glyph.check : "";
+            font-family: Theme.icons;
+            font-size: 12px * Theme.text-scale;
+            color: Theme.accent-text;
+            vertical-alignment: center;
+            width: 14px * Theme.text-scale;
+            accessible-role: none;
+        }
+    }
+}
+
+// The list under an open picker. It keeps the marked option in view. With
+// filter, a field on top narrows the list as you type.
 component ComboList inherits Rectangle {
     in property <[SetComboRow]> rows;
     in property <string> cid;
+    in property <bool> filter;
     property <length> want: SettingsState.combo-scroll;
     property <length> row-h: 44px * Theme.text-scale;
+    property <length> top: root.filter ? 36px * Theme.text-scale + 2 * Theme.sp-1 : 0px;
+    // The room the page's view leaves under the picker's own button, with
+    // the margin `reveal` keeps round what it shows. The rows scroll
+    // inside whatever is left, so the view never cuts the list; three rows
+    // always show, however short the window.
+    property <length> room: SettingsState.view-height - 2 * Theme.sp-5 - 44px * Theme.text-scale - Theme.sp-1 - root.top;
+    property <length> most: max(3 * root.row-h, min(320px * Theme.text-scale, root.room));
     background: Theme.raised;
     border-radius: Theme.r-card;
-    height: min(list.preferred-height + 2 * Theme.sp-1, 320px * Theme.text-scale);
-    clip: true;
+    drop-shadow-blur: Theme.shadow-soft-blur;
+    drop-shadow-offset-y: Theme.shadow-soft-y;
+    drop-shadow-color: Theme.shadow-soft;
+    height: root.top + min(list.preferred-height + 2 * Theme.sp-1, root.most);
 
     function keep() {
-        fl.content-y = max(fl.height - fl.viewport-height, min(0px, fl.height / 2 - root.want));
+        fl.content-y = max(min(0px, fl.height - fl.content-height), min(0px, fl.height / 2 - root.want));
     }
 
     changed want => {
         root.keep();
     }
+    // Opened: the page scrolls until the whole list is on screen (or, when
+    // it is taller than the view, its top is). Again when the list gets
+    // its rows or grows (at init it may not have them yet).
     init => {
         root.keep();
+        SettingsState.reveal(self.absolute-position.y, self.height);
+    }
+    changed height => {
+        SettingsState.reveal(self.absolute-position.y, self.height);
     }
 
-    fl := Flickable {
+    if root.filter: TextField {
+        x: Theme.sp-1;
+        y: Theme.sp-1;
+        width: parent.width - 2 * Theme.sp-1;
+        label: "Filter the list";
+        placeholder: "Type to filter";
+        quiet: true;
+        init => {
+            self.focus-field();
+        }
+        edited(t) => {
+            SettingsState.text-edited("combo-filter", t);
+        }
+    }
+
+    Rectangle {
         x: 0;
-        y: 0;
+        y: root.top;
         width: parent.width;
-        height: parent.height;
-        content-width: self.width;
-        content-height: list.preferred-height + 2 * Theme.sp-1;
-        list := VerticalLayout {
+        height: parent.height - root.top;
+        clip: true;
+        fl := Flickable {
             x: 0;
-            y: Theme.sp-1;
-            width: fl.width;
-            padding-left: Theme.sp-1;
-            padding-right: Theme.sp-1;
-            for r[i] in root.rows: Rectangle {
-                height: r.header ? 28px * Theme.text-scale : root.row-h;
-                border-radius: Theme.r-row;
-                background: r.header ? transparent : i == SettingsState.combo-mark || opt-touch.has-hover ? Theme.fill-2 : transparent;
-                if r.header: Text {
-                    x: Theme.sp-3;
-                    width: parent.width - 2 * Theme.sp-3;
-                    height: parent.height;
-                    text: r.name;
-                    font-size: Theme.meta;
-                    font-weight: 600;
-                    color: Theme.label-3;
-                    vertical-alignment: bottom;
-                }
-                opt-touch := TouchArea {
-                    enabled: !r.header;
-                    mouse-cursor: pointer;
-                    clicked => {
-                        SettingsState.pick(root.cid, r.id);
-                    }
-                }
-                if !r.header: HorizontalLayout {
-                    padding-left: Theme.sp-3;
-                    padding-right: Theme.sp-3;
-                    spacing: Theme.sp-2;
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            content-height: list.preferred-height + 2 * Theme.sp-1;
+            list := VerticalLayout {
+                x: 0;
+                y: Theme.sp-1;
+                width: fl.width;
+                padding-left: Theme.sp-1;
+                padding-right: Theme.sp-1;
+                for r[i] in root.rows: VerticalLayout {
+                    if r.header: Rectangle {
+                        height: 28px * Theme.text-scale;
                         Text {
+                            x: Theme.sp-3;
+                            width: parent.width - 2 * Theme.sp-3;
+                            height: parent.height - Theme.sp-1;
                             text: r.name;
-                            font-size: Theme.row;
-                            color: Theme.label;
-                            overflow: elide;
-                        }
-                        if r.detail != "": Text {
-                            text: r.detail;
                             font-size: Theme.meta;
+                            font-weight: 600;
                             color: Theme.label-3;
-                            overflow: elide;
+                            vertical-alignment: bottom;
                         }
                     }
+                    if !r.header: ListOption {
+                        height: root.row-h;
+                        name: r.name;
+                        detail: r.detail;
+                        checked: r.checked;
+                        marked: i == SettingsState.combo-mark;
+                        clicked => {
+                            SettingsState.pick(root.cid, r.id);
+                        }
+                    }
+                }
+                if root.rows.length == 0: Rectangle {
+                    height: root.row-h;
                     Text {
-                        text: r.checked ? Glyph.check : "";
-                        font-family: Theme.icons;
-                        font-size: 12px * Theme.text-scale;
-                        color: Theme.accent-text;
+                        x: Theme.sp-3;
+                        text: "Nothing matches.";
+                        font-size: Theme.row;
+                        color: Theme.label-3;
                         vertical-alignment: center;
-                        width: 14px * Theme.text-scale;
                     }
                 }
             }
+        }
+        // More rows above or below: the list melts into its own paper at
+        // that edge, so a row is never cut through its words.
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: Theme.sp-5;
+            opacity: fl.content-y < -1px ? 1 : 0;
+            animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+            background: @linear-gradient(180deg, Theme.raised 0%, Theme.raised.transparentize(1) 100%);
+        }
+        Rectangle {
+            x: 0;
+            y: parent.height - self.height;
+            width: parent.width;
+            height: Theme.sp-5;
+            border-bottom-left-radius: Theme.r-card;
+            border-bottom-right-radius: Theme.r-card;
+            opacity: fl.content-y > fl.height - fl.content-height + 1px ? 1 : 0;
+            animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+            background: @linear-gradient(180deg, Theme.raised.transparentize(1) 0%, Theme.raised 100%);
         }
     }
 }
 
 // A picker that opens in place, under its button: never cut off by the
-// window, since it is part of the page.
+// window, since it is part of the page. Space, Enter or Down opens it;
+// then the arrows, Home, End, Enter and Esc work the list, and typing
+// jumps to a name (or narrows the list, with filter).
 export component Combo inherits VerticalLayout {
     in property <string> cid;
     in property <SetComboView> view;
     in property <bool> enabled: true;
+    in property <bool> filter;
+    in property <string> label;
     property <bool> open: SettingsState.combo-open == root.cid;
+    // Opened from the keyboard: the keyboard comes back here on closing.
+    property <bool> keyed;
     spacing: Theme.sp-1;
 
-    Rectangle {
+    changed open => {
+        if (!self.open && self.keyed) {
+            self.keyed = false;
+            face-fs.focus();
+        }
+    }
+
+    face := Rectangle {
         min-height: 44px * Theme.text-scale;
         border-radius: Theme.r-plate;
         background: !root.enabled ? Theme.fill-1 : combo-touch.has-hover || root.open ? Theme.fill-2 : Theme.fill-1;
+        animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+        accessible-role: combobox;
+        accessible-label: root.label;
+        accessible-value: root.view.label;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-enabled: root.enabled;
+        accessible-action-default => {
+            if (root.enabled) {
+                SettingsState.act("combo", root.cid);
+            }
+        }
+
         combo-touch := TouchArea {
             enabled: root.enabled;
             mouse-cursor: pointer;
@@ -677,11 +1464,14 @@ export component Combo inherits VerticalLayout {
                     font-size: Theme.row;
                     color: root.enabled ? Theme.label : Theme.label-3;
                     overflow: elide;
+                    accessible-role: none;
                 }
                 if root.view.detail != "": Text {
                     text: root.view.detail;
                     font-size: Theme.meta;
-                    color: Theme.label-3;
+                    // The face is a wash: slate holds on the lightest one
+                    // only, so ink once it deepens.
+                    color: combo-touch.has-hover || root.open ? Theme.label : Theme.label-2;
                     overflow: elide;
                 }
             }
@@ -691,12 +1481,37 @@ export component Combo inherits VerticalLayout {
                 font-size: 10px * Theme.text-scale;
                 color: Theme.label-3;
                 vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        FocusRing {
+            on: root.enabled && face-fs.has-focus;
+            radius: Theme.r-plate;
+        }
+        face-fs := FocusScope {
+            x: 0;
+            width: 0;
+            enabled: root.enabled;
+            focus-on-click: false;
+            changed has-focus => {
+                if (self.has-focus) {
+                    SettingsState.reveal(face.absolute-position.y, face.height);
+                }
+            }
+            key-pressed(e) => {
+                if (e.text == Key.Space || e.text == Key.Return || e.text == Key.DownArrow) {
+                    root.keyed = true;
+                    SettingsState.act("combo", root.cid);
+                    return accept;
+                }
+                return reject;
             }
         }
     }
     if root.open: ComboList {
         rows: root.view.rows;
         cid: root.cid;
+        filter: root.filter;
     }
     if root.view.note != "": Note {
         text: root.view.note;

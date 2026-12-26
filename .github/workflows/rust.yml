@@ -428,6 +428,144 @@ jobs:
             Upload exe|${{ steps.uploadexe.outcome }}
         run: node tools/ci-publish.mjs
 
+  # installer.nsi on its own, in a few minutes and without the cargo build:
+  # makensis has to compile the script, and its Uninstall section has to do
+  # what src-tauri/src/agents/uninstall.rs relies on. A small stand-in exe
+  # takes the app's place; it notes how it was called and ends with the
+  # code, or after the wait, the step asks for. The section is run four
+  # ways: for an update (the exe must not be asked to undo anything), after
+  # a clean undo, after a failed one and after one that hangs (the
+  # uninstall still finishes, silently, and the exe is gone). The build job
+  # packs the real installer later; this job is here so a broken script is
+  # known before that hour is spent.
+  installer-script:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Restore NSIS toolset
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/tauri/NSIS
+          key: tauri-nsis-${{ runner.os }}-2.12.4-${{ hashFiles('tools/seed-nsis.ps1', 'tools/nsis/*') }}
+
+      - name: Seed NSIS toolset
+        run: pwsh -NoProfile -File ../tools/seed-nsis.ps1
+
+      - name: Compile installer.nsi
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'nsi-check'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          @'
+          use std::io::Write;
+          fn main() {
+              let args: Vec<String> = std::env::args().skip(1).collect();
+              if let Ok(log) = std::env::var("AEVAL_STUB_LOG") {
+                  if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                      let _ = writeln!(f, "{}", args.join(" "));
+                  }
+              }
+              let secs = std::env::var("AEVAL_STUB_SLEEP").ok().and_then(|s| s.parse().ok()).unwrap_or(0u64);
+              std::thread::sleep(std::time::Duration::from_secs(secs));
+              let code = std::env::var("AEVAL_STUB_EXIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0i32);
+              std::process::exit(code);
+          }
+          '@ | Set-Content (Join-Path $work 'stub.rs')
+          rustc -O -o (Join-Path $work 'stub.exe') (Join-Path $work 'stub.rs')
+          if ($LASTEXITCODE -ne 0) { Write-Output '::error title=Compile installer.nsi::the stand-in exe did not compile'; exit 1 }
+          $makensis = Join-Path $env:LOCALAPPDATA 'tauri\NSIS\makensis.exe'
+          $log = Join-Path $work 'makensis.log'
+          # pwsh: Git Bash would rewrite makensis's /D arguments as paths.
+          & $makensis /V3 /DVERSION=0.0.0 "/DSRCEXE=$work\stub.exe" "/DOUTFILE=$work\setup.exe" installer.nsi 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0 -or -not (Test-Path "$work\setup.exe")) {
+            $tail = ((Get-Content $log -Tail 40) -join "`n").Replace("`r", '').Replace('%', '%25').Replace("`n", '%0A')
+            Write-Output "::error title=Compile installer.nsi::makensis exit code $code%0A$tail"
+            exit 1
+          }
+          $warnings = @(Select-String -Path $log -Pattern '^\s*warning').Count
+          Write-Output "::notice title=Compile installer.nsi::compiled, $warnings warning line(s)"
+
+      - name: Uninstall section check
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'nsi-check'
+          $setup = Join-Path $work 'setup.exe'
+          $dir = Join-Path $work 'app'
+          $exe = Join-Path $dir 'Aevaleron.exe'
+          $un = Join-Path $dir 'uninstall.exe'
+          $calls = Join-Path $work 'calls.log'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Aevaleron'
+          $env:AEVAL_STUB_LOG = $calls
+          $fails = New-Object System.Collections.Generic.List[string]
+          function Check([string]$Name, [bool]$Ok, [string]$Detail) {
+            $mark = if ($Ok) { 'ok' } else { 'FAIL' }
+            Write-Host "[NSI] $Name=$mark $Detail"
+            if (-not $Ok) { $fails.Add("$Name $Detail") }
+          }
+          # Runs one exe to its end: its exit code, or 'timeout' after two minutes.
+          function Run([string]$File, [string]$Arguments) {
+            $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+            $null = $p.Handle # keeps ExitCode readable once the process is gone
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); return 'timeout' }
+            return "$($p.ExitCode)"
+          }
+          # /D= goes last and takes no quotes. _?= runs the uninstaller in
+          # place, so the step can wait for it; it then cannot delete itself.
+          function Install([string]$Name) {
+            $code = Run $setup "/S /D=$dir"
+            Check "$Name.install" ($code -eq '0' -and (Test-Path $exe) -and (Test-Path $un)) "exit=$code"
+          }
+          function Uninstall([string]$Name, [string]$Mode) {
+            $code = Run $un "/S ${Mode}_?=$dir"
+            Check "$Name.finished" ($code -eq '0') "exit=$code"
+            Check "$Name.exeGone" (-not (Test-Path $exe)) $exe
+            Check "$Name.entryGone" (-not (Test-Path $key)) $key
+          }
+          function Asked { @(Get-Content $calls -ErrorAction SilentlyContinue | Where-Object { $_ -eq '--uninstall-agents' }).Count }
+
+          # An update: the hooks stay, so the exe is not asked to undo them.
+          Install 'update'
+          Check 'update.entry' (Test-Path $key) $key
+          Uninstall 'update' '/UPDATE '
+          Check 'update.notAsked' ((Asked) -eq 0) "asked=$(Asked)"
+
+          # A clean undo: asked once, while the exe was still there.
+          $env:AEVAL_STUB_EXIT = '0'
+          Install 'clean'
+          Uninstall 'clean' ''
+          Check 'clean.askedOnce' ((Asked) -eq 1) "asked=$(Asked)"
+
+          # A failed undo: the person is told (not in a silent run), and the
+          # uninstall goes on.
+          $env:AEVAL_STUB_EXIT = '1'
+          Install 'failed'
+          Uninstall 'failed' ''
+          Check 'failed.asked' ((Asked) -eq 2) "asked=$(Asked)"
+
+          # An undo that hangs: given 20 seconds, then the uninstall goes on.
+          $env:AEVAL_STUB_EXIT = '0'
+          $env:AEVAL_STUB_SLEEP = '300'
+          Install 'hung'
+          $start = Get-Date
+          Uninstall 'hung' ''
+          $took = [int]((Get-Date) - $start).TotalSeconds
+          Check 'hung.asked' ((Asked) -eq 3) "asked=$(Asked)"
+          Check 'hung.gaveUp' ($took -ge 15 -and $took -lt 90) "seconds=$took"
+
+          Get-Process -Name Aevaleron -ErrorAction SilentlyContinue | Stop-Process -Force
+          if ($fails.Count -gt 0) {
+            foreach ($f in $fails) { Write-Output "::error title=Uninstall section check::$($f.Replace('%', '%25'))" }
+            exit 1
+          }
+          Write-Output '::notice title=Uninstall section check::update, clean, failed and hung undo all pass'
+
   # The native screenshots of this build (ui-shots.yml), from the exe the
   # build job uploaded: no second compile. rust/native-ui only.
   shots:

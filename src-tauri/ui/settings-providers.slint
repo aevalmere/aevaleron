@@ -1,11 +1,170 @@
-// Settings' Providers and Models pages (settings.html #pg-providers,
-// #pg-models). A provider row is its head (place, name, key hint, state)
-// and, while open, what its state offers: a message, the key field, the
-// actions and the order buttons. Press a head and move it to reorder.
+// Settings' AI services and Models pages (lane L7). "Your services" lists what
+// can answer with the least effort: the command-line tools found on this
+// PC (signed in already, no key needed) and OpenRouter, plus any service
+// that has a key. Everything else waits under Advanced: the other
+// services, the tools that are not installed, which service does which
+// job, and what happens when one fails.
+//
+// Every row works the same way: its head says the name, its state and
+// what it is, and a press opens it. What the row can do is inside: the
+// switch for a tool, Connect or the key field for a service that takes a
+// key, then the actions and the order buttons.
 
-import { Theme, Glyph, Button } from "theme.slint";
+import { Theme, Motion, Glyph, FocusRing } from "theme.slint";
 import { SettingsState, SetProvRow, SetCliRow, SetRoleRow } from "settings-state.slint";
-import { PageTitle, Group, Note, Switch, SwitchRow, ChoiceOption, Segments, TextField, TextButton, Disclosure, Combo } from "settings-widgets.slint";
+import { PageTitle, SectionTitle, Group, Note, RowNote, SwitchRow, ChoiceList, Segments, TextField, TextButton, Button, Disclosure, StackRow, Combo } from "settings-widgets.slint";
+
+// The head every row here shares: it opens the row on a press, on Space
+// or on Enter, and shows the ring when Tab is on it.
+component RowHead inherits Rectangle {
+    in property <string> label;
+    in property <bool> open;
+    in property <MouseCursor> cursor: MouseCursor.pointer;
+    callback flip();
+    out property <bool> has-hover: head-touch.has-hover;
+    min-height: 56px * Theme.text-scale;
+    border-radius: Theme.r-row;
+    background: head-touch.has-hover ? Theme.fill-1 : transparent;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => {
+        root.flip();
+    }
+
+    // The head's content sits inside its touch area, so the head knows the
+    // pointer is on it wherever on it that is.
+    head-touch := TouchArea {
+        mouse-cursor: root.cursor;
+        clicked => {
+            root.flip();
+        }
+        @children
+    }
+    FocusRing {
+        on: head-fs.has-focus;
+        radius: Theme.r-row;
+    }
+    head-fs := FocusScope {
+        x: 0;
+        width: 0;
+        focus-on-click: false;
+        changed has-focus => {
+            if (self.has-focus) {
+                SettingsState.reveal(root.absolute-position.y, root.height);
+            }
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.flip();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// The head of every service row, a key service or a command-line tool
+// alike: the name (with "Answers now" on the one that does), under it the
+// state in a word and what the service is, and the chevron. Nothing else
+// is on a head: what a row can do is inside it, and the first thing
+// inside is how to switch it on or off.
+component ServiceHead inherits RowHead {
+    in property <string> name;
+    in property <bool> answers;
+    in property <string> word;
+    in property <string> tone;
+    in property <string> detail;
+    in property <bool> mono;
+    // A grip, on a row that can be dragged to a new place in the order.
+    in property <bool> grip;
+    label: root.name + ", " + root.word;
+
+    @children
+    HorizontalLayout {
+        padding-left: Theme.sp-3;
+        padding-right: Theme.sp-3;
+        spacing: Theme.sp-3;
+        if root.grip: Text {
+            text: "\u{E700}";
+            font-family: Theme.icons;
+            font-size: 12px * Theme.text-scale;
+            color: Theme.label-3;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: Theme.sp-2;
+                alignment: start;
+                Text {
+                    text: root.name;
+                    font-size: Theme.row;
+                    font-weight: 600;
+                    color: Theme.label;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                if root.answers: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 20px * Theme.text-scale;
+                        width: cap.preferred-width + 2 * Theme.sp-2;
+                        border-radius: self.height / 2;
+                        background: Theme.accent-wash;
+                        border-width: Theme.edge-width;
+                        border-color: Theme.edge;
+                        cap := Text {
+                            text: "Answers now";
+                            font-size: Theme.meta;
+                            font-weight: 600;
+                            // Ink: the pill is a wash.
+                            color: Theme.label;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            // The state, then what the service is. Under the pointer the
+            // head is a wash, where the quiet tones fall short: ink then.
+            HorizontalLayout {
+                spacing: 0px;
+                Text {
+                    text: root.word;
+                    font-size: Theme.meta;
+                    color: root.tone == "danger" ? Theme.danger : root.has-hover ? Theme.label : Theme.label-2;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.detail == "" ? "" : "\u{a0}\u{b7} " + root.detail;
+                    font-size: Theme.meta;
+                    font-family: root.mono ? Theme.mono : Theme.font;
+                    color: root.has-hover ? Theme.label : Theme.label-3;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+        }
+        Text {
+            text: root.open ? Glyph.up : Glyph.down;
+            font-family: Theme.icons;
+            font-size: 10px * Theme.text-scale;
+            color: Theme.label-3;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
 
 component ProvRowView inherits Rectangle {
     in property <SetProvRow> it;
@@ -17,6 +176,8 @@ component ProvRowView inherits Rectangle {
     property <bool> shown: false;
     property <length> pressed-y;
     property <length> head-h: 56px * Theme.text-scale;
+    // A drag knows where it lands only while every row is in one list.
+    property <bool> draggable: SettingsState.ordered && SettingsState.prov-one-list && root.count > 1;
     property <bool> dragged: SettingsState.drag-id == root.it.id;
     property <bool> lands-here: SettingsState.drag-id != "" && !root.dragged && SettingsState.drag-to == root.index;
 
@@ -26,6 +187,16 @@ component ProvRowView inherits Rectangle {
     }
     changed focus-at => {
         field.focus-field();
+    }
+    // A row that comes back (Advanced was closed and opened) shows what
+    // its field held.
+    init => {
+        field.set-text(root.it.field-text);
+    }
+
+    function flip() {
+        SettingsState.combo-open = "";
+        SettingsState.open-row = root.open ? "" : "prov-" + root.it.id;
     }
 
     border-radius: Theme.r-row;
@@ -38,16 +209,27 @@ component ProvRowView inherits Rectangle {
         y: 0;
         width: parent.width - 2 * Theme.sp-3;
         height: 2px;
+        border-radius: 1px;
         background: Theme.accent;
     }
 
     VerticalLayout {
-        Rectangle {
-            min-height: root.head-h;
-            border-radius: Theme.r-row;
-            background: head-touch.has-hover ? Theme.fill-1 : transparent;
-            head-touch := TouchArea {
-                mouse-cursor: SettingsState.ordered ? MouseCursor.grab : MouseCursor.pointer;
+        ServiceHead {
+            name: root.it.name;
+            answers: root.it.is-default;
+            word: root.it.word;
+            tone: root.it.tone;
+            detail: root.it.sub;
+            mono: root.it.mono;
+            grip: root.draggable;
+            open: root.open;
+            flip => {
+                root.flip();
+            }
+            // The drag sits over the head's own press: a press that does
+            // not move opens the row, one that moves carries it.
+            TouchArea {
+                mouse-cursor: root.draggable ? MouseCursor.grab : MouseCursor.pointer;
                 pointer-event(e) => {
                     if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
                         root.pressed-y = self.mouse-y;
@@ -56,13 +238,12 @@ component ProvRowView inherits Rectangle {
                         if (SettingsState.drag-id == root.it.id) {
                             SettingsState.prov-move(root.it.id, SettingsState.drag-to);
                         } else {
-                            SettingsState.combo-open = "";
-                            SettingsState.open-row = root.open ? "" : "prov-" + root.it.id;
+                            root.flip();
                         }
                     }
                 }
                 moved => {
-                    if (self.pressed && SettingsState.ordered && root.count > 1) {
+                    if (self.pressed && root.draggable) {
                         if (SettingsState.drag-id == root.it.id || abs(self.mouse-y - root.pressed-y) > 6px) {
                             SettingsState.drag-id = root.it.id;
                             SettingsState.drag-to = max(0, min(root.count - 1, root.index + round((self.mouse-y - root.pressed-y) / root.head-h)));
@@ -70,116 +251,33 @@ component ProvRowView inherits Rectangle {
                     }
                 }
             }
-            HorizontalLayout {
-                padding-left: Theme.sp-2;
-                padding-right: Theme.sp-3;
-                spacing: Theme.sp-3;
-                if SettingsState.ordered: Text {
-                    text: "\u{E700}";
-                    font-family: Theme.icons;
-                    font-size: 12px * Theme.text-scale;
-                    color: Theme.label-3;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: root.it.pos;
-                    font-size: Theme.caption;
-                    color: Theme.label-3;
-                    vertical-alignment: center;
-                    min-width: 12px;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    // The name, and "Default" beside it on the one that
-                    // answers now, so the status column stays in line.
-                    HorizontalLayout {
-                        spacing: Theme.sp-2;
-                        alignment: start;
-                        Text {
-                            text: root.it.name;
-                            font-size: Theme.row;
-                            font-weight: 600;
-                            color: Theme.label;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        if root.it.is-default: VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                height: 18px * Theme.text-scale;
-                                width: cap.preferred-width + 2 * Theme.sp-2;
-                                border-radius: self.height / 2;
-                                background: Theme.accent-wash;
-                                cap := Text {
-                                    text: "Default";
-                                    font-size: Theme.meta;
-                                    font-weight: 600;
-                                    color: Theme.accent-text;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                    Text {
-                        text: root.it.sub;
-                        font-size: Theme.meta;
-                        font-family: root.it.mono ? Theme.mono : Theme.font;
-                        color: Theme.label-3;
-                        overflow: elide;
-                    }
-                }
-                HorizontalLayout {
-                    spacing: Theme.sp-1;
-                    alignment: start;
-                    min-width: 96px * Theme.text-scale;
-                    Text {
-                        text: root.it.icon;
-                        font-family: Theme.icons;
-                        font-size: 12px * Theme.text-scale;
-                        color: root.it.tone == "danger" ? Theme.danger : root.it.tone == "ok" ? Theme.accent-text : Theme.label-2;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: root.it.word;
-                        font-size: Theme.caption;
-                        color: root.it.tone == "danger" ? Theme.danger : root.it.tone == "ok" ? Theme.accent-text : Theme.label-2;
-                        vertical-alignment: center;
-                    }
-                }
-                Text {
-                    text: root.open ? Glyph.up : Glyph.down;
-                    font-family: Theme.icons;
-                    font-size: 10px * Theme.text-scale;
-                    color: Theme.label-3;
-                    vertical-alignment: center;
-                }
-            }
         }
 
         Rectangle {
             clip: true;
             height: root.open ? body.preferred-height : 0px;
+            animate height { duration: Theme.reduced-motion ? 0ms : Theme.fast; easing: Motion.ease-out; }
             body := VerticalLayout {
                 padding-left: Theme.sp-3;
                 padding-right: Theme.sp-3;
+                // Room for the focus ring of the first control: this body
+                // is clipped while it folds.
+                padding-top: Theme.sp-1;
                 padding-bottom: Theme.sp-4;
                 spacing: Theme.sp-3;
 
-                if root.it.msg != "": Note {
+                if root.open && root.it.msg != "": Note {
                     text: root.it.msg;
                     tone: root.it.msg-danger ? "danger" : "";
                     font-size: Theme.row;
                     color: root.it.msg-danger ? Theme.danger : Theme.label-2;
                 }
 
-                if root.it.clip != "": HorizontalLayout {
+                if root.open && root.it.clip != "": HorizontalLayout {
                     spacing: Theme.sp-3;
                     Text {
                         text: "Key on the clipboard: " + root.it.clip;
-                        font-size: Theme.caption;
+                        font-size: Theme.meta;
                         font-family: Theme.mono;
                         color: Theme.label-2;
                         vertical-alignment: center;
@@ -196,24 +294,27 @@ component ProvRowView inherits Rectangle {
                 }
 
                 // The field lives as long as the row: a re-render never
-                // moves it, so a half-pasted key survives.
+                // moves it, so a half-pasted key survives. Hidden, not
+                // clipped, when the row has no field: a clip here would
+                // cut the field's focus ring.
                 Rectangle {
                     height: root.it.field ? field-col.preferred-height : 0px;
-                    clip: true;
                     field-col := VerticalLayout {
-                        spacing: Theme.sp-1;
+                        visible: root.it.field;
+                        spacing: Theme.sp-2;
                         Text {
                             text: root.it.field-label;
-                            font-size: Theme.caption;
+                            font-size: Theme.meta;
                             color: Theme.label-2;
                         }
                         HorizontalLayout {
                             spacing: Theme.sp-2;
                             field := TextField {
+                                label: root.it.field-label;
                                 placeholder: root.it.placeholder;
                                 password: !root.shown;
                                 mono: true;
-                                enabled: !root.it.busy;
+                                enabled: !root.it.busy && root.open && root.it.field;
                                 edited(t) => {
                                     SettingsState.prov-edited(root.it.id, t);
                                 }
@@ -224,6 +325,7 @@ component ProvRowView inherits Rectangle {
                             Button {
                                 text: root.shown ? "Hide" : "Show";
                                 enabled: !root.it.busy;
+                                focusable: root.open && root.it.field;
                                 clicked => {
                                     root.shown = !root.shown;
                                     field.focus-field();
@@ -233,6 +335,7 @@ component ProvRowView inherits Rectangle {
                                 text: "Save";
                                 prominent: root.it.save-prominent;
                                 enabled: !root.it.busy;
+                                focusable: root.open && root.it.field;
                                 clicked => {
                                     SettingsState.prov-act(root.it.id, "save", field.text);
                                 }
@@ -241,7 +344,7 @@ component ProvRowView inherits Rectangle {
                     }
                 }
 
-                if root.it.actions.length > 0: HorizontalLayout {
+                if root.open && root.it.actions.length > 0: HorizontalLayout {
                     spacing: Theme.sp-2;
                     alignment: start;
                     for a in root.it.actions: HorizontalLayout {
@@ -276,7 +379,7 @@ component ProvRowView inherits Rectangle {
                     }
                 }
 
-                if root.it.order: HorizontalLayout {
+                if root.open && root.it.order: HorizontalLayout {
                     spacing: Theme.sp-1;
                     alignment: start;
                     TextButton {
@@ -306,328 +409,157 @@ component ProvRowView inherits Rectangle {
     }
 }
 
-// A command-line tool: its head (name, what was found, the switch) and,
-// while open, the program, Test, Use first and the path field. A tool
-// that is not installed says how to get it and keeps only the path field.
-component CliRowView inherits Rectangle {
+// What an open command-line tool row holds. Built only while it is open.
+component CliBody inherits VerticalLayout {
     in property <SetCliRow> it;
-    property <bool> open: SettingsState.open-row == "prov-" + root.it.id;
     property <int> epoch: root.it.epoch;
-
     changed epoch => {
         path-field.set-text(root.it.field-text);
     }
     init => {
         path-field.set-text(root.it.field-text);
     }
+    padding-left: Theme.sp-3;
+    padding-right: Theme.sp-3;
+    padding-top: Theme.sp-1;
+    padding-bottom: Theme.sp-4;
+    spacing: Theme.sp-3;
+
+    // On or off: the first thing in the row, as Connect is for a service
+    // that takes a key.
+    if root.it.installed: SwitchRow {
+        inset: true;
+        text: "Answer through " + root.it.name;
+        says: "Uses the sign-in the tool already has. No API key.";
+        checked: root.it.enabled;
+        enabled: !root.it.busy;
+        toggled(v) => {
+            SettingsState.cli-toggle(root.it.id, v);
+        }
+    }
+
+    if root.it.how != "": Note {
+        text: root.it.how;
+        font-size: Theme.row;
+        color: Theme.label-2;
+    }
+
+    if root.it.path != "": Text {
+        text: root.it.path;
+        font-size: Theme.meta;
+        font-family: Theme.mono;
+        color: Theme.label-2;
+        overflow: elide;
+    }
+
+    if root.it.msg != "": Note {
+        text: root.it.msg;
+        tone: root.it.msg-danger ? "danger" : "";
+        font-size: Theme.row;
+        color: root.it.msg-danger ? Theme.danger : Theme.label-2;
+    }
+
+    if root.it.installed: HorizontalLayout {
+        spacing: Theme.sp-2;
+        alignment: start;
+        Button {
+            text: root.it.testing ? "Testing…" : "Test";
+            enabled: !root.it.busy;
+            clicked => {
+                SettingsState.cli-act(root.it.id, "test", "");
+            }
+        }
+        if root.it.show-first: TextButton {
+            text: "Use first";
+            enabled: !root.it.busy;
+            clicked => {
+                SettingsState.cli-act(root.it.id, "first", "");
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: Theme.sp-2;
+        Text {
+            text: "Where the program is, if it was not found";
+            font-size: Theme.meta;
+            color: Theme.label-2;
+        }
+        HorizontalLayout {
+            spacing: Theme.sp-2;
+            path-field := TextField {
+                label: "Where the program is";
+                placeholder: "Found on its own when empty";
+                mono: true;
+                enabled: !root.it.busy;
+                accepted(t) => {
+                    SettingsState.cli-act(root.it.id, "path", t);
+                }
+            }
+            Button {
+                text: "Save";
+                enabled: !root.it.busy;
+                clicked => {
+                    SettingsState.cli-act(root.it.id, "path", path-field.text);
+                }
+            }
+        }
+    }
+}
+
+// A command-line tool: the same head as every service and, while open,
+// its switch, the program, Test, Use first and the path field. A tool
+// that is not installed says how to get it and keeps only the path field.
+component CliRowView inherits Rectangle {
+    in property <SetCliRow> it;
+    property <bool> open: SettingsState.open-row == "prov-" + root.it.id;
+    property <bool> alive: false;
+
+    function flip() {
+        SettingsState.combo-open = "";
+        SettingsState.open-row = root.open ? "" : "prov-" + root.it.id;
+    }
+
+    changed open => {
+        if (self.open) {
+            self.alive = true;
+        }
+    }
+    init => {
+        self.alive = self.open;
+    }
+    Timer {
+        interval: Theme.fast + 30ms;
+        running: !root.open && root.alive;
+        triggered => {
+            root.alive = false;
+        }
+    }
 
     border-radius: Theme.r-row;
 
     VerticalLayout {
-        Rectangle {
-            min-height: 56px * Theme.text-scale;
-            border-radius: Theme.r-row;
-            background: head-touch.has-hover ? Theme.fill-1 : transparent;
-            head-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    SettingsState.combo-open = "";
-                    SettingsState.role-open = "";
-                    SettingsState.open-row = root.open ? "" : "prov-" + root.it.id;
-                }
-            }
-            HorizontalLayout {
-                padding-left: Theme.sp-3;
-                padding-right: Theme.sp-3;
-                spacing: Theme.sp-3;
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    Text {
-                        text: root.it.name;
-                        font-size: Theme.row;
-                        font-weight: 600;
-                        color: Theme.label;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.it.status;
-                        font-size: Theme.meta;
-                        color: root.it.status-danger ? Theme.danger : Theme.label-3;
-                        overflow: elide;
-                    }
-                }
-                if root.it.installed: VerticalLayout {
-                    alignment: center;
-                    Switch {
-                        checked: root.it.enabled;
-                        enabled: !root.it.busy;
-                        toggled(v) => {
-                            SettingsState.cli-toggle(root.it.id, v);
-                        }
-                    }
-                }
-                Text {
-                    text: root.open ? Glyph.up : Glyph.down;
-                    font-family: Theme.icons;
-                    font-size: 10px * Theme.text-scale;
-                    color: Theme.label-3;
-                    vertical-alignment: center;
-                }
+        ServiceHead {
+            name: root.it.name;
+            answers: root.it.first;
+            word: root.it.word;
+            tone: root.it.tone;
+            detail: root.it.detail;
+            open: root.open;
+            flip => {
+                root.flip();
             }
         }
 
         Rectangle {
             clip: true;
             height: root.open ? body.preferred-height : 0px;
+            animate height { duration: Theme.reduced-motion ? 0ms : Theme.fast; easing: Motion.ease-out; }
             body := VerticalLayout {
-                padding-left: Theme.sp-3;
-                padding-right: Theme.sp-3;
-                padding-bottom: Theme.sp-4;
-                spacing: Theme.sp-3;
-
-                if root.it.how != "": Note {
-                    text: root.it.how;
-                    font-size: Theme.row;
-                    color: Theme.label-2;
-                }
-
-                if root.it.path != "": Text {
-                    text: root.it.path;
-                    font-size: Theme.caption;
-                    font-family: Theme.mono;
-                    color: Theme.label-2;
-                    overflow: elide;
-                }
-
-                if root.it.msg != "": Note {
-                    text: root.it.msg;
-                    tone: root.it.msg-danger ? "danger" : "";
-                    font-size: Theme.row;
-                    color: root.it.msg-danger ? Theme.danger : Theme.label-2;
-                }
-
-                if root.it.installed: HorizontalLayout {
-                    spacing: Theme.sp-2;
-                    alignment: start;
-                    Button {
-                        text: root.it.testing ? "Testing…" : "Test";
-                        enabled: !root.it.busy;
-                        clicked => {
-                            SettingsState.cli-act(root.it.id, "test", "");
-                        }
-                    }
-                    if root.it.show-first: TextButton {
-                        text: "Use first";
-                        enabled: !root.it.busy;
-                        clicked => {
-                            SettingsState.cli-act(root.it.id, "first", "");
-                        }
-                    }
-                }
-
-                // The field lives as long as the row, so a re-render never
-                // takes what is being typed.
-                VerticalLayout {
-                    spacing: Theme.sp-1;
-                    Text {
-                        text: "Program path";
-                        font-size: Theme.caption;
-                        color: Theme.label-2;
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.sp-2;
-                        path-field := TextField {
-                            placeholder: "Found on its own when empty";
-                            mono: true;
-                            enabled: !root.it.busy;
-                            accepted(t) => {
-                                SettingsState.cli-act(root.it.id, "path", t);
-                            }
-                        }
-                        Button {
-                            text: "Save";
-                            enabled: !root.it.busy;
-                            clicked => {
-                                SettingsState.cli-act(root.it.id, "path", path-field.text);
-                            }
-                        }
-                    }
+                if root.alive: CliBody {
+                    it: root.it;
                 }
             }
-        }
-    }
-}
-
-// One job and the provider it tries first: a picker that opens in place.
-component RolePick inherits Rectangle {
-    in property <SetRoleRow> it;
-    property <bool> open: SettingsState.role-open == root.it.role;
-    border-radius: Theme.r-row;
-
-    VerticalLayout {
-        padding-left: Theme.sp-3;
-        padding-right: Theme.sp-3;
-        padding-top: Theme.sp-2;
-        padding-bottom: Theme.sp-2;
-        spacing: Theme.sp-1;
-        HorizontalLayout {
-            spacing: Theme.sp-3;
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                spacing: 2px;
-                Text {
-                    text: root.it.title;
-                    font-size: Theme.row;
-                    color: Theme.label;
-                    wrap: word-wrap;
-                }
-                if root.it.note != "": Text {
-                    text: root.it.note;
-                    font-size: Theme.meta;
-                    color: Theme.label-3;
-                    wrap: word-wrap;
-                }
-            }
-            Rectangle {
-                min-width: 200px * Theme.text-scale;
-                min-height: 40px * Theme.text-scale;
-                border-radius: Theme.r-plate;
-                background: face-touch.has-hover || root.open ? Theme.fill-2 : Theme.fill-1;
-                face-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        SettingsState.combo-open = "";
-                        SettingsState.role-open = root.open ? "" : root.it.role;
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: Theme.sp-3;
-                    padding-right: Theme.sp-3;
-                    spacing: Theme.sp-2;
-                    Text {
-                        text: root.it.label;
-                        font-size: Theme.row;
-                        color: Theme.label;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.open ? Glyph.up : Glyph.down;
-                        font-family: Theme.icons;
-                        font-size: 10px * Theme.text-scale;
-                        color: Theme.label-3;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-        }
-        if root.open: Rectangle {
-            background: Theme.raised;
-            border-radius: Theme.r-card;
-            VerticalLayout {
-                padding: Theme.sp-1;
-                for r in root.it.rows: Rectangle {
-                    min-height: 40px * Theme.text-scale;
-                    border-radius: Theme.r-row;
-                    background: opt-touch.has-hover ? Theme.fill-2 : transparent;
-                    opt-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            SettingsState.role-open = "";
-                            SettingsState.role-pick(root.it.role, r.id);
-                        }
-                    }
-                    HorizontalLayout {
-                        padding-left: Theme.sp-3;
-                        padding-right: Theme.sp-3;
-                        padding-top: Theme.sp-1;
-                        padding-bottom: Theme.sp-1;
-                        spacing: Theme.sp-2;
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 1;
-                            Text {
-                                text: r.name;
-                                font-size: Theme.row;
-                                color: Theme.label;
-                                overflow: elide;
-                            }
-                            if r.detail != "": Text {
-                                text: r.detail;
-                                font-size: Theme.meta;
-                                color: Theme.label-3;
-                                overflow: elide;
-                            }
-                        }
-                        Text {
-                            text: r.checked ? Glyph.check : "";
-                            font-family: Theme.icons;
-                            font-size: 12px * Theme.text-scale;
-                            color: Theme.accent-text;
-                            vertical-alignment: center;
-                            width: 14px * Theme.text-scale;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// The command-line tools (Claude Code, Codex, Gemini CLI) and the
-// provider each job tries first.
-component CliPicker inherits VerticalLayout {
-    spacing: Theme.sp-3;
-    HorizontalLayout {
-        padding-top: Theme.sp-3;
-        spacing: Theme.sp-3;
-        Text {
-            text: "Command-line tools";
-            font-size: Theme.title;
-            font-weight: 600;
-            color: Theme.label;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-        TextButton {
-            text: SettingsState.cli-checking ? "Checking…" : "Check again";
-            enabled: !SettingsState.cli-checking;
-            clicked => {
-                SettingsState.cli-act("", "check", "");
-            }
-        }
-    }
-    Note {
-        text: "These answer through the program on this PC, signed in with your own account. No key needed.";
-        font-size: Theme.row;
-        color: Theme.label-2;
-    }
-    if SettingsState.clis.length > 0: Group {
-        for c in SettingsState.clis: CliRowView {
-            it: c;
-        }
-    }
-    if SettingsState.clis.length == 0: Note {
-        text: SettingsState.cli-checking ? "Looking for them…" : "None found.";
-    }
-    Text {
-        text: "Provider for each job";
-        font-size: Theme.title;
-        font-weight: 600;
-        color: Theme.label;
-    }
-    Note {
-        text: "Automatic follows the order above. A job with its own pick tries that provider first.";
-        font-size: Theme.row;
-        color: Theme.label-2;
-    }
-    Group {
-        for r in SettingsState.roles: RolePick {
-            it: r;
         }
     }
 }
@@ -635,41 +567,139 @@ component CliPicker inherits VerticalLayout {
 export component ProvidersPage inherits VerticalLayout {
     spacing: Theme.sp-3;
     PageTitle {
-        text: "Providers";
-        lede: SettingsState.ordered ? "Answers come from the first ready provider in this list. Drag to change the order." : "Answers come from the first ready provider in this list.";
+        text: "AI services";
+        lede: "Aevaleron answers through one of these. Some need an API key, which is a password the service gives you: open a row to get one.";
+    }
+    SectionTitle {
+        text: "Your services";
     }
     Group {
-        for p[i] in SettingsState.providers: ProvRowView {
-            it: p;
-            index: i;
-            count: SettingsState.providers.length;
+        if SettingsState.cli-picker-shown: VerticalLayout {
+            for c in SettingsState.clis: VerticalLayout {
+                if c.installed: CliRowView {
+                    it: c;
+                }
+            }
+        }
+        for p[i] in SettingsState.providers: VerticalLayout {
+            if p.main: ProvRowView {
+                it: p;
+                index: i;
+                count: SettingsState.providers.length;
+            }
+        }
+        if SettingsState.cli-picker-shown: HorizontalLayout {
+            padding-left: Theme.sp-3;
+            padding-right: Theme.sp-2;
+            padding-top: Theme.sp-2;
+            padding-bottom: Theme.sp-2;
+            spacing: Theme.sp-3;
+            Note {
+                text: SettingsState.cli-checking ? "Looking for Claude Code, Codex and Gemini CLI on this PC…"
+                    : SettingsState.cli-found ? "The coding tools here answer through your own sign-in, so they need no API key."
+                    : "Claude Code, Codex and Gemini CLI show here when they are installed. They answer through your own sign-in, so they need no API key.";
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: center;
+                TextButton {
+                    text: SettingsState.cli-checking ? "Checking…" : "Check again";
+                    enabled: !SettingsState.cli-checking;
+                    clicked => {
+                        SettingsState.cli-act("", "check", "");
+                    }
+                }
+            }
         }
     }
-    if SettingsState.cli-picker-shown: CliPicker { }
-    if SettingsState.prov-live != "": Note {
+    if SettingsState.prov-live != "": RowNote {
         text: SettingsState.prov-live;
-        font-size: Theme.row;
-        color: Theme.label-2;
+        big: true;
     }
-    if SettingsState.failover-shown: Group {
-        SwitchRow {
-            text: "When one is busy or fails, try the next";
-            checked: SettingsState.failover-across;
-            toggled(v) => {
-                SettingsState.toggle("failover-across", v);
+    Group {
+        adv := Disclosure {
+            standalone: true;
+            own-open <=> SettingsState.prov-advanced;
+            title: "Advanced";
+            summary: SettingsState.advanced-summary;
+            if adv.alive: VerticalLayout {
+                spacing: Theme.sp-2;
+                SectionTitle {
+                    flush: true;
+                    text: "More services";
+                }
+                for p[i] in SettingsState.providers: VerticalLayout {
+                    if !p.main: ProvRowView {
+                        it: p;
+                        index: i;
+                        count: SettingsState.providers.length;
+                    }
+                }
+                if SettingsState.cli-picker-shown: VerticalLayout {
+                    for c in SettingsState.clis: VerticalLayout {
+                        if !c.installed: CliRowView {
+                            it: c;
+                        }
+                    }
+                }
+                if SettingsState.ordered: Note {
+                    text: SettingsState.prov-one-list ? "Answers come from the first ready service. Drag a row, or open it and use Move up and Move down, to change the order." : "Answers come from the first ready service. Open a row and use Move up, Move down or Use first to change the order.";
+                }
+                if SettingsState.cli-picker-shown: VerticalLayout {
+                    spacing: Theme.sp-2;
+                    SectionTitle {
+                        flush: true;
+                        text: "Service for each kind of work";
+                    }
+                    Note {
+                        text: "Automatic follows the order. A kind of work with its own pick tries that service first.";
+                    }
+                    for r in SettingsState.roles: VerticalLayout {
+                        spacing: Theme.sp-1;
+                        padding-top: Theme.sp-2;
+                        Text {
+                            text: r.title;
+                            font-size: Theme.row;
+                            color: Theme.label;
+                        }
+                        if r.note != "": Note {
+                            text: r.note;
+                        }
+                        Combo {
+                            cid: "role-" + r.role;
+                            label: r.title;
+                            view: { label: r.label, detail: "", note: "", rows: r.rows };
+                        }
+                    }
+                }
+                if SettingsState.failover-shown: VerticalLayout {
+                    SectionTitle {
+                        flush: true;
+                        text: "When a service is busy or fails";
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Try the next one";
+                        checked: SettingsState.failover-across;
+                        toggled(v) => {
+                            SettingsState.toggle("failover-across", v);
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Ask me before switching from free models to a paid service";
+                        checked: SettingsState.failover-ask;
+                        enabled: SettingsState.failover-across;
+                        toggled(v) => {
+                            SettingsState.toggle("failover-ask", v);
+                        }
+                    }
+                }
             }
         }
-        SwitchRow {
-            text: "Ask me before switching from free models to a paid provider";
-            indent: Theme.sp-4;
-            checked: SettingsState.failover-ask;
-            enabled: SettingsState.failover-across;
-            toggled(v) => {
-                SettingsState.toggle("failover-ask", v);
-            }
-        }
     }
-    if SettingsState.key-storage != "": Note {
+    if SettingsState.key-storage != "": RowNote {
         text: SettingsState.key-storage;
         tone: SettingsState.key-storage-warn ? "warn" : "";
     }
@@ -681,25 +711,18 @@ export component ModelsPage inherits VerticalLayout {
         text: "Models";
     }
     Group {
-        ChoiceOption {
-            name: "Automatic (recommended)";
-            note: "Aevaleron picks a model for each job: free ones on OpenRouter, the recommended one elsewhere.";
-            checked: SettingsState.models-mode == "auto";
-            clicked => {
-                SettingsState.act("models-mode", "auto");
-            }
-        }
-        ChoiceOption {
-            name: "Choose for each job";
-            checked: SettingsState.models-mode == "custom";
-            clicked => {
-                SettingsState.act("models-mode", "custom");
-            }
+        ChoiceList {
+            group: "models-mode";
+            choices: [
+                { id: "auto", name: "Automatic (recommended)", note: "Aevaleron picks a model for each kind of work: free models on OpenRouter and, on other services, the one that service suggests.", checked: SettingsState.models-mode == "auto", enabled: true },
+                { id: "custom", name: "Choose for each kind of work", note: "Reading the screen, answering, doing tasks.", checked: SettingsState.models-mode == "custom", enabled: true },
+            ];
         }
     }
     if SettingsState.models-mode == "custom": VerticalLayout {
         spacing: Theme.sp-3;
         if SettingsState.models-for.length > 0: HorizontalLayout {
+            padding-left: Theme.sp-3;
             spacing: Theme.sp-3;
             Text {
                 text: "Models for";
@@ -713,44 +736,61 @@ export component ModelsPage inherits VerticalLayout {
             }
         }
         Group {
-            Disclosure {
+            model-row := Disclosure {
                 rid: "sec-model";
                 title: "Screen model";
                 summary: SettingsState.model-summary;
-                Note {
-                    text: "Looks at your screen and answers.";
-                }
-                Combo {
-                    cid: "model";
-                    view: SettingsState.model-combo;
-                }
-            }
-            Disclosure {
-                rid: "sec-brain";
-                title: "Answer model";
-                summary: SettingsState.brain-summary;
-                SwitchRow {
-                    text: "Let the screen model read, and a bigger model answer";
-                    checked: SettingsState.brain-enabled;
-                    toggled(v) => {
-                        SettingsState.toggle("brain-enabled", v);
+                if model-row.alive: VerticalLayout {
+                    spacing: Theme.sp-3;
+                    Note {
+                        text: "Looks at your screen and answers.";
+                    }
+                    Combo {
+                        cid: "model";
+                        label: "Screen model";
+                        filter: true;
+                        view: SettingsState.model-combo;
                     }
                 }
-                if SettingsState.brain-enabled: Combo {
-                    cid: "brain";
-                    view: SettingsState.brain-combo;
+            }
+            brain-row := Disclosure {
+                rid: "sec-brain";
+                title: "Answer model";
+                note: "The screen model reads, and a bigger model answers.";
+                summary: SettingsState.brain-summary;
+                has-switch: true;
+                checked: SettingsState.brain-enabled;
+                toggled(v) => {
+                    SettingsState.toggle("brain-enabled", v);
+                }
+                if brain-row.alive: VerticalLayout {
+                    spacing: Theme.sp-3;
+                    if SettingsState.brain-enabled: Combo {
+                        cid: "brain";
+                        label: "Answer model";
+                        filter: true;
+                        view: SettingsState.brain-combo;
+                    }
+                    if !SettingsState.brain-enabled: Note {
+                        text: "Off: the screen model answers by itself. Turn this on to choose a second model.";
+                    }
                 }
             }
-            Disclosure {
+            agent-row := Disclosure {
                 rid: "sec-agent-model";
                 title: "Task model";
                 summary: SettingsState.agent-model-summary;
-                Note {
-                    text: "Any model works. Tools means it calls actions natively; JSON mode means it writes them out, which works but slips more often.";
-                }
-                Combo {
-                    cid: "agent";
-                    view: SettingsState.agent-combo;
+                if agent-row.alive: VerticalLayout {
+                    spacing: Theme.sp-3;
+                    Note {
+                        text: "Does the tasks you ask for. Any model works. The ones marked Tools can press buttons directly, so they make the fewest slips.";
+                    }
+                    Combo {
+                        cid: "agent";
+                        label: "Task model";
+                        filter: true;
+                        view: SettingsState.agent-combo;
+                    }
                 }
             }
         }
@@ -763,9 +803,9 @@ export component ModelsPage inherits VerticalLayout {
                 SettingsState.toggle("show-paid", v);
             }
         }
-        if !SettingsState.paid-shown: Note {
+        if !SettingsState.paid-shown: RowNote {
             text: "Every model here is billed per question.";
-            font-size: Theme.row;
+            big: true;
         }
     }
 }

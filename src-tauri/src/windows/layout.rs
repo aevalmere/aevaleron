@@ -15,6 +15,16 @@ pub const INPUT_MIN_HEIGHT: f64 = 62.0;
 /// never cut by the window (B-polish). Scaled by the text size.
 pub const INPUT_MAX_HEIGHT: f64 = 400.0;
 pub const DEFAULT_INPUT_HEIGHT: f64 = 76.0;
+/// The clear room round the bar's glass inside its window, on every side:
+/// the plate's shadow lives there. Clear pixels pass clicks, so it costs
+/// nothing to the app underneath.
+pub const BAR_MARGIN: f64 = 24.0;
+/// The open bar's capsule with one line in it, at 100% text.
+pub const BAR_REST: f64 = 56.0;
+/// The open bar's stage at 100% text: room for a seven-line question and
+/// the fullest tray under it. The window is this tall from the moment the
+/// bar opens, so a row never waits for a resize and is never cut by one.
+pub const BAR_COLUMN: f64 = 480.0;
 /// Output window minimum (ARCHITECTURE.md 10.3: 320x160).
 pub const OUTPUT_MIN_HEIGHT: f64 = 160.0;
 pub const OUTPUT_MAX_FRACTION: f64 = 0.66;
@@ -416,6 +426,56 @@ pub fn input_bounds(wa: Rect, anchor: &Anchor, width: f64, height: f64, text_sca
     r
 }
 
+/// The open bar's stage: the column of screen its glass may use.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarStage {
+    /// The whole column, DIPs. The window is this plus `BAR_MARGIN`.
+    pub column: Rect,
+    /// No room under the bar: the capsule keeps the column's bottom and the
+    /// tray opens over it.
+    pub flip: bool,
+}
+
+/// Where the open bar goes. The stored position is the capsule's: with one
+/// line in it, the capsule sits exactly where the anchor says, and the
+/// column hangs from its top edge, or stands on its bottom edge when the
+/// display has no room below.
+pub fn bar_stage(wa: Rect, anchor: &Anchor, width: f64, text_scale: f64) -> BarStage {
+    let s = if text_scale.is_finite() {
+        text_scale.clamp(1.0, 3.0)
+    } else {
+        1.0
+    };
+    let rest = bounds_for_size(wa, (width, round(BAR_REST * s)), anchor);
+    let want = round(BAR_COLUMN * s);
+    // The room from the capsule's top down, and from its bottom up.
+    let below = wa.y + wa.height - rest.y;
+    let above = rest.y + rest.height - wa.y;
+    let flip = want > below && above > below;
+    let h = want.min(if flip { above } else { below }).max(rest.height);
+    let y = if flip {
+        rest.y + rest.height - h
+    } else {
+        rest.y
+    };
+    BarStage {
+        column: Rect::new(rest.x, y, width, h),
+        flip,
+    }
+}
+
+/// The part of its column the bar covers when its capsule and tray are
+/// `height` tall together: from the top, or from the bottom when flipped.
+pub fn bar_covered(column: Rect, flip: bool, height: f64) -> Rect {
+    let h = clamp(round(height), BAR_REST.min(column.height), column.height);
+    let y = if flip {
+        column.y + column.height - h
+    } else {
+        column.y
+    };
+    Rect::new(column.x, y, column.width, h)
+}
+
 /// POS-23: the side of the display an output dodges to.
 pub fn dodge_x(wa: Rect, b: Rect) -> f64 {
     let on_left = b.x + b.width / 2.0 < wa.x + wa.width / 2.0;
@@ -441,6 +501,45 @@ mod tests {
             off_x: x,
             off_y: y,
         }
+    }
+
+    #[test]
+    fn the_bar_stage_keeps_the_capsule_where_the_anchor_says() {
+        // Top right: the capsule's top-left is the anchor's, the column
+        // hangs under it.
+        let top = bar_stage(wa(), &a("right", "top", 16.0, 16.0), 600.0, 1.0);
+        assert_eq!(top.column, Rect::new(1304.0, 16.0, 600.0, BAR_COLUMN));
+        assert!(!top.flip);
+        assert_eq!(
+            bar_covered(top.column, top.flip, 56.0),
+            Rect::new(1304.0, 16.0, 600.0, 56.0)
+        );
+        // Bottom: no room below, so the column stands on the capsule's
+        // bottom edge and the tray opens upward.
+        let low = bar_stage(wa(), &a("center", "bottom", 0.0, 16.0), 600.0, 1.0);
+        assert!(low.flip);
+        assert_eq!(low.column.y + low.column.height, 1040.0 - 16.0);
+        assert_eq!(
+            bar_covered(low.column, low.flip, 120.0),
+            Rect::new(660.0, 1040.0 - 16.0 - 120.0, 600.0, 120.0)
+        );
+        // Centre: the capsule is centred and there is room under it.
+        let mid = bar_stage(wa(), &a("center", "center", 0.0, 0.0), 600.0, 1.0);
+        assert_eq!(mid.column.y, 492.0);
+        assert!(!mid.flip);
+        // Bigger text makes a taller stage; a short display caps it.
+        assert_eq!(
+            bar_stage(wa(), &a("left", "top", 16.0, 16.0), 600.0, 1.5)
+                .column
+                .height,
+            720.0
+        );
+        let short = Rect::new(0.0, 0.0, 800.0, 400.0);
+        let s = bar_stage(short, &a("left", "top", 16.0, 16.0), 600.0, 1.0);
+        assert_eq!((s.column.y, s.column.height, s.flip), (16.0, 384.0, false));
+        // What the bar covers never leaves its column.
+        assert_eq!(bar_covered(top.column, false, 9000.0).height, BAR_COLUMN);
+        assert_eq!(bar_covered(top.column, false, 0.0).height, BAR_REST);
     }
 
     #[test]

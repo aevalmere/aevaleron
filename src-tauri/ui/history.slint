@@ -1,11 +1,15 @@
 // History (history/history.html), native (lane native-ui). The search, the
 // list (one group per day; a row is the question, the opening of the
 // answer and when), the footer with Undo and Delete all, and the row menu.
+// The whole window is one thick glass plate: nothing opaque lies under the
+// list, rows and the search are ink washes, and nothing has an outline.
+// Delete shows on the row the pointer or the keyboard is on.
 // The list is a ListView: only the rows in view exist, so thousands of
 // conversations scroll as cheaply as ten. src/ui/history.rs drives it.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, Glyph, IconButton, Button, MenuRow } from "theme.slint";
+import { Theme, Motion, Glyph, IconButton, Button, MenuRow, TipLayer, FocusRing } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 import { TextField, TextButton } from "settings-widgets.slint";
 
 // A day's heading, or a conversation.
@@ -18,6 +22,7 @@ export struct HistRow {
 }
 
 export component HistoryWindow inherits Window {
+    // Paper under the plate until the first one lands.
     background: Theme.base;
     default-font-family: Theme.font;
     default-font-size: Theme.row;
@@ -42,6 +47,8 @@ export component HistoryWindow inherits Window {
     in property <int> menu-mark: 0;
     out property <string> query: search.text;
     out property <length> list-height: lv.visible-height;
+    // How far the list is scrolled, for a menu opened from the keyboard.
+    out property <length> list-scroll: -lv.content-y;
 
     callback drag();
     callback maximize();
@@ -75,10 +82,19 @@ export component HistoryWindow inherits Window {
         }
     }
 
+    // The window is opaque and DWM rounds it: the plate fills it.
+    GlassSurface {
+        slot: 0;
+        radius: 0px;
+        thick: true;
+        width: root.width;
+        height: root.height;
+    }
+
     VerticalLayout {
         // The title area: drag to move, double-click to maximize.
         Rectangle {
-            height: 48px;
+            height: 52px;
             TouchArea {
                 pointer-event(e) => {
                     if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
@@ -105,7 +121,7 @@ export component HistoryWindow inherits Window {
                     IconButton {
                         glyph: Glyph.close;
                         tip: "Close history";
-                        size: 28px;
+                        size: Theme.target;
                         glyph-size: 11px;
                         clicked => {
                             root.close-clicked();
@@ -119,13 +135,16 @@ export component HistoryWindow inherits Window {
         HorizontalLayout {
             padding-left: Theme.sp-4;
             padding-right: Theme.sp-4;
-            padding-bottom: Theme.sp-2;
+            padding-bottom: Theme.sp-3;
             spacing: Theme.sp-2;
             Rectangle {
                 horizontal-stretch: 1;
                 height: 40px * Theme.text-scale;
                 border-radius: self.height / 2;
                 background: Theme.fill-1;
+                // Under a contrast theme the wash is not a shape: an edge.
+                border-width: Theme.edge-width;
+                border-color: Theme.edge;
                 HorizontalLayout {
                     padding-left: Theme.sp-3;
                     padding-right: Theme.sp-1;
@@ -134,12 +153,15 @@ export component HistoryWindow inherits Window {
                         text: Glyph.search;
                         font-family: Theme.icons;
                         font-size: 13px * Theme.text-scale;
-                        color: Theme.label-3;
+                        // On the field's wash: the darker slate.
+                        color: Theme.label-2;
                         vertical-alignment: center;
                     }
                     search := TextField {
                         placeholder: "Search your conversations";
                         background: transparent;
+                        // The capsule round it carries the edge.
+                        border-width: 0px;
                         edited(t) => {
                             root.search-edited(t);
                         }
@@ -152,7 +174,7 @@ export component HistoryWindow inherits Window {
                         IconButton {
                             glyph: Glyph.close;
                             tip: "Clear the search";
-                            size: 28px;
+                            size: Theme.target;
                             glyph-size: 10px;
                             clicked => {
                                 search.set-text("");
@@ -189,14 +211,15 @@ export component HistoryWindow inherits Window {
         Rectangle {
             vertical-stretch: 1;
             lv := ListView {
+                accessible-label: "Conversations";
                 visible: root.list-shown;
                 for r[i] in root.rows: Rectangle {
-                    height: r.header ? 36px * Theme.text-scale : 68px * Theme.text-scale;
+                    height: r.header ? 40px * Theme.text-scale : 78px * Theme.text-scale;
                     if r.header: Text {
                         x: Theme.sp-5;
                         y: 0;
                         width: parent.width - 2 * Theme.sp-5;
-                        height: parent.height - Theme.sp-1;
+                        height: parent.height - Theme.sp-2;
                         text: r.title;
                         font-size: Theme.caption;
                         font-weight: 600;
@@ -210,6 +233,18 @@ export component HistoryWindow inherits Window {
                         height: parent.height - 4px;
                         border-radius: Theme.r-plate;
                         background: i == root.mark ? Theme.fill-2 : row-touch.has-hover ? Theme.fill-1 : transparent;
+                        accessible-role: list-item;
+                        accessible-label: r.title + ", " + r.meta;
+                        accessible-item-selected: i == root.mark;
+                        accessible-action-default => {
+                            root.open-row(r.id);
+                        }
+                        // The keyboard's row wears the ring: a tone step
+                        // alone looks the same as a hover.
+                        FocusRing {
+                            on: i == root.mark;
+                            radius: Theme.r-plate;
+                        }
                         row-touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
@@ -223,12 +258,12 @@ export component HistoryWindow inherits Window {
                         }
                         HorizontalLayout {
                             padding-left: Theme.sp-3;
-                            padding-right: Theme.sp-1;
+                            padding-right: Theme.sp-2;
                             spacing: Theme.sp-2;
                             VerticalLayout {
                                 alignment: center;
                                 horizontal-stretch: 1;
-                                spacing: 2px;
+                                spacing: 3px;
                                 Text {
                                     text: r.title;
                                     font-size: Theme.row;
@@ -236,26 +271,36 @@ export component HistoryWindow inherits Window {
                                     color: Theme.label;
                                     overflow: elide;
                                 }
+                                // A marked or hovered row is a wash, and
+                                // on a wash every line is ink: slate
+                                // reads only on bare glass.
                                 if r.reply != "": Text {
                                     text: r.reply;
                                     font-size: Theme.caption;
-                                    color: Theme.label-2;
+                                    color: i == root.mark || row-touch.has-hover ? Theme.label : Theme.label-2;
                                     overflow: elide;
                                 }
                                 Text {
                                     text: r.meta;
                                     font-size: Theme.meta;
-                                    color: Theme.label-3;
+                                    color: i == root.mark || row-touch.has-hover ? Theme.label : Theme.label-3;
                                     overflow: elide;
                                 }
                             }
                             VerticalLayout {
                                 alignment: center;
+                                // Only on the row in hand: a bin on
+                                // every row is a column of noise.
                                 IconButton {
                                     glyph: Glyph.delete;
                                     tip: "Delete";
-                                    size: 30px;
+                                    size: Theme.target;
                                     glyph-size: 12px;
+                                    // Not a Tab stop: the Delete key and
+                                    // the menu key act on the marked row.
+                                    focusable: false;
+                                    opacity: row-touch.has-hover || self.hovered || i == root.mark ? 1 : 0;
+                                    animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
                                     clicked => {
                                         root.delete-row(r.id);
                                     }
@@ -292,9 +337,9 @@ export component HistoryWindow inherits Window {
         // The footer: the count, a note with Undo, Delete all, or the
         // confirmation in its place.
         HorizontalLayout {
-            min-height: 48px;
+            min-height: 52px;
             padding-left: Theme.sp-5;
-            padding-right: Theme.sp-3;
+            padding-right: Theme.sp-4;
             spacing: Theme.sp-2;
             if root.confirm-text == "" && root.note-text == "" && root.count-text != "": Text {
                 text: root.count-text;
@@ -380,9 +425,9 @@ export component HistoryWindow inherits Window {
         y: max(4px, min(root.menu-y, root.height - self.height - 4px));
         border-radius: Theme.r-card;
         background: Theme.raised;
-        drop-shadow-blur: 16px;
-        drop-shadow-color: #5A3A3A2B;
-        drop-shadow-offset-y: 4px;
+        drop-shadow-blur: Theme.shadow-blur;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-offset-y: Theme.shadow-y;
         menu-col := VerticalLayout {
             padding: Theme.sp-1;
             MenuRow {
@@ -408,4 +453,7 @@ export component HistoryWindow inherits Window {
             }
         }
     }
+
+    // Draws the tips of the icon buttons, over everything.
+    TipLayer { }
 }

@@ -4,7 +4,11 @@
 //! `ui:text-scale {scale}` to every window when either changes, and to each
 //! page when it says hello. The person's factor is the stored `textScale`.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use crate::shell::{AppHandle, Manager};
 use serde_json::json;
@@ -35,9 +39,48 @@ pub fn effective(os: f64, user: f64) -> f64 {
     ((os * clamp_user(user)).min(MAX) * 1000.0).round() / 1000.0
 }
 
-/// Windows' text size, 1.0 to 2.25: UISettings.TextScaleFactor, or where
-/// Settings writes it when WinRT cannot be reached.
+/// Windows' text size as last read, and when.
+fn remembered() -> &'static Mutex<Option<(f64, Instant)>> {
+    static R: OnceLock<Mutex<Option<(f64, Instant)>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(None))
+}
+
+/// How long a read is good for when nothing would say it changed: only
+/// while the change event could not be registered. With the event in place
+/// (`WATCHED`) a read is good until the event forgets it.
+const FRESH: Duration = Duration::from_secs(30);
+
+/// Whether TextScaleFactorChanged is registered, so a change always reaches
+/// `invalidate`.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a read made `age` ago still stands.
+fn still_fresh(age: Duration, watched: bool) -> bool {
+    watched || age < FRESH
+}
+
+/// Windows' text size changed, or may have: the next question reads it.
+pub fn invalidate() {
+    *remembered().lock() = None;
+}
+
+/// Windows' text size, 1.0 to 2.25. Reading it activates a WinRT object,
+/// and one open of the bar asks several times, so the answer is remembered
+/// until Windows says it changed (`invalidate`).
 pub fn os_factor() -> f64 {
+    if let Some((v, at)) = *remembered().lock() {
+        if still_fresh(at.elapsed(), WATCHED.load(Ordering::Relaxed)) {
+            return v;
+        }
+    }
+    let v = read_os_factor();
+    *remembered().lock() = Some((v, Instant::now()));
+    v
+}
+
+/// UISettings.TextScaleFactor, or where Settings writes it when WinRT
+/// cannot be reached.
+fn read_os_factor() -> f64 {
     ui_settings_factor()
         .or_else(registry_factor)
         .filter(|v| (1.0..=2.25).contains(v))
@@ -86,12 +129,14 @@ pub fn send_to(app: &AppHandle, label: &str) {
     super::emit(app, label, "ui:text-scale", json!({ "scale": scale() }));
 }
 
-/// `ui:text-scale` to every window.
+/// `ui:text-scale` to every window. The open bar's stage grows with the
+/// type, so it is placed again.
 pub fn broadcast(app: &AppHandle) {
     let s = scale();
     for (label, _) in app.webview_windows() {
         super::emit(app, &label, "ui:text-scale", json!({ "scale": s }));
     }
+    super::restage_bar(app);
 }
 
 /// Follows the Windows text size: UISettings' TextScaleFactorChanged tells
@@ -114,21 +159,49 @@ fn watch_ui_settings(app: &AppHandle) -> Option<UISettings> {
     let settings = UISettings::new().ok()?;
     let a = app.clone();
     let changed = TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
+        invalidate();
         broadcast(&a);
         Ok(())
     });
     settings.TextScaleFactorChanged(&changed).ok()?;
+    // From here a change is always told; a read made before this instant
+    // is dropped in case one slipped between the read and the registration.
+    WATCHED.store(true, Ordering::Relaxed);
+    invalidate();
     Some(settings)
 }
 
 fn poll(app: &AppHandle) {
-    let mut last = os_factor();
+    let mut last = read_os_factor();
     loop {
         std::thread::sleep(Duration::from_secs(2));
-        let now = os_factor();
+        let now = read_os_factor();
         if (now - last).abs() > 0.001 {
             last = now;
+            invalidate();
             broadcast(app);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_stands_until_told_when_the_event_is_registered() {
+        // Watched: an hour-old read is still the answer, so opening the bar
+        // never activates the WinRT object again.
+        assert!(still_fresh(Duration::from_secs(3600), true));
+        // Not watched: it expires, so a change is seen without the event.
+        assert!(still_fresh(Duration::from_secs(29), false));
+        assert!(!still_fresh(Duration::from_secs(31), false));
+    }
+
+    #[test]
+    fn the_scale_is_clamped() {
+        assert_eq!(effective(2.25, 2.0), MAX);
+        assert_eq!(effective(f64::NAN, 1.0), 1.0);
+        assert_eq!(clamp_user(1.26), 1.3);
     }
 }

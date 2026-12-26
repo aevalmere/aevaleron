@@ -124,12 +124,18 @@ fn on_exit(app: &AppHandle) {
     hotkeys::unregister_all();
     history::get().flush_now();
     desktop::shutdown();
+    // agents lane: the lid setting goes back to the person's own, the PC
+    // may sleep again and the time worked is saved.
+    agents::on_exit();
     updater::destroy();
     updater::install_on_quit();
     tray::destroy(app);
 }
 
-/// Everything that was Tauri's `setup`, on the UI thread before the loop.
+/// What was Tauri's `setup`, on the UI thread before the loop, in the
+/// order a person notices: the icon by the clock and live shortcuts first,
+/// since nothing is drawn at start and those two are what "it is running"
+/// means. Everything else ([`finish_setup`]) is queued behind them.
 fn setup(handle: &AppHandle, doorbell: &instance::Doorbell) -> shell::Result<()> {
     if quiet_run() {
         // The checks work the round button: its window is what they
@@ -138,7 +144,41 @@ fn setup(handle: &AppHandle, doorbell: &instance::Doorbell) -> shell::Result<()>
         // And the gate that asks: its card is what they answer.
         store::get().set_agent_settings(&serde_json::json!({ "permission": "risky" }));
     }
+    // The rest is queued now, before anything else can queue a task, so it
+    // is the first thing the loop does. The loop runs its queued tasks, in
+    // order, before it reads a single message: what a page posts while it
+    // loads, a shortcut pressed or a tray click made meanwhile all find
+    // every service in place, as they did when setup was one piece.
+    let h = handle.clone();
+    let rest = move || {
+        crash::guard("setup", || finish_setup(&h));
+    };
+    shell::platform::post(Box::new(rest))?;
     windows::boot(handle)?;
+    // Its labels about voice and the agents are filled in by the second
+    // hotkeys::apply, once those two are up.
+    if let Err(e) = tray::init(handle) {
+        crash::write("tray", &e.to_string());
+    }
+    shell::marks::set("tray");
+    hotkeys::apply(handle);
+    shell::marks::set("hotkeys");
+    // LIFE-01: a second launch opens the bar; one that came during boot is
+    // answered now. Queued, never run on the spot: it needs the services.
+    let h = handle.clone();
+    doorbell.answer(move || {
+        let h2 = h.clone();
+        let open = move || {
+            crash::guard("second-instance", || windows::trigger_capture(&h2));
+        };
+        let _ = shell::platform::post(Box::new(open));
+    });
+    Ok(())
+}
+
+/// The part of setup nobody is waiting for at the icon: the services, voice,
+/// the agents, the updater. On the UI thread, as the loop's first task.
+fn finish_setup(handle: &AppHandle) {
     // Desktop helper client and the CI checks (split c).
     desktop::setup(handle);
     // Ask, the agent and the hooks between the splits.
@@ -150,10 +190,8 @@ fn setup(handle: &AppHandle, doorbell: &instance::Doorbell) -> shell::Result<()>
     store::get().decide_presence();
     // Not apply: boot leaves Task Manager's StartupApproved alone.
     autostart::sync();
-    // Before hotkeys::apply, which refreshes the tray labels.
-    if let Err(e) = tray::init(handle) {
-        crash::write("tray", &e.to_string());
-    }
+    // Again, now that the hooks exist: the flags it reads are the host's,
+    // and it refreshes the tray labels with voice's and the agents' state.
     hotkeys::apply(handle);
     hotkeys::report_failures(handle);
     updater::init(handle, &paths::user_data_dir());
@@ -175,7 +213,18 @@ fn setup(handle: &AppHandle, doorbell: &instance::Doorbell) -> shell::Result<()>
         state::shared(handle).call(handle, |k| k.warm_catalogue.as_ref());
     }
     if !quiet_run() {
-        windows::start_keep_on_top(handle);
+        // LIFE-19: every 4 s, every visible window back on top. The timer
+        // runs only while a window is on screen (shell/platform.rs).
+        let h = handle.clone();
+        shell::platform::while_shown(std::time::Duration::from_secs(4), move || {
+            // With nobody at the keyboard nothing new comes to the front,
+            // and a card can stay up all night: the windows are put back
+            // on top within four seconds of the person's return instead.
+            if agents::nobody_here() {
+                return;
+            }
+            crash::guard("keep-on-top", || windows::keep_on_top(&h));
+        });
     }
     if selftest::smoke_enabled() {
         let h = handle.clone();
@@ -185,16 +234,15 @@ fn setup(handle: &AppHandle, doorbell: &instance::Doorbell) -> shell::Result<()>
         let h = handle.clone();
         std::thread::spawn(move || shots::run(h));
     }
-    // LIFE-01: a second launch opens the bar; one that came during boot is
-    // answered now.
-    let h = handle.clone();
-    doorbell.answer(move || {
-        let h2 = h.clone();
-        let _ = h.run_on_main_thread(move || {
-            crash::guard("second-instance", || windows::trigger_capture(&h2));
-        });
-    });
-    Ok(())
+}
+
+/// A page window was shown or hidden (shell/platform.rs, on the UI thread).
+fn page_shown(label: &str, shown: bool) {
+    // While an agent's card is up, Alt+Tab jumps to that agent's window:
+    // the keyboard hook is wanted for that even with dictation off.
+    if label == agents::LABEL {
+        voice::card_shown(shown);
+    }
 }
 
 pub fn run() {
@@ -203,7 +251,24 @@ pub fn run() {
     if agents::hook::run_if_asked() {
         return;
     }
+    // agents lane: so does a command an agent runs from its shell
+    // (`--awake 2h`, `--notify`, `--sleep`, `--status`). It asks the running
+    // app, prints the answer and ends with the answer's exit code. No
+    // window opens and no second copy starts.
+    if let Some(code) = agents::cli::run_if_asked() {
+        std::process::exit(code);
+    }
+    // agents lane: the uninstaller runs the exe with this before it deletes
+    // it, to take the app's entries out of the coding agents' config.
+    if std::env::args().nth(1).as_deref() == Some("--uninstall-agents") {
+        // What it could not undo, and a panic, are written down. Not with
+        // crash::install: that makes the data folder, and a folder made
+        // here would stop an AevalBuddy profile being adopted below.
+        crash::log_only(&paths::user_data_dir());
+        std::process::exit(agents::uninstall::run());
+    }
     windows::mark_start();
+    shell::marks::begin();
     notify::set_app_user_model_id();
     // Before anything reads the folder: an AevalBuddy profile becomes ours.
     paths::adopt_old_name();
@@ -235,6 +300,7 @@ pub fn run() {
         });
     });
     shell::sys::on_theme_change(ui::on_theme_change);
+    shell::platform::on_shown(page_shown);
     hotkeys::init(&handle);
 
     if let Err(e) = setup(&handle, &doorbell) {

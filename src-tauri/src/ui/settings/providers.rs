@@ -80,19 +80,35 @@ fn article(name: &str) -> &'static str {
     }
 }
 
-/// Every state is a word plus an icon; the icon is decoration.
-fn status_info(s: &str) -> (&'static str, &'static str, &'static str) {
+/// A key service's state in a word, as its row's head says it, and the
+/// tone ("danger": a problem the person has to fix).
+fn status_info(s: &str) -> (&'static str, &'static str) {
     match s {
-        "not-added" => ("Not added", "\u{EA3A}", ""),
-        "checking" => ("Checking…", "\u{E72C}", ""),
-        "ready" => ("Ready", "\u{E930}", "ok"),
-        "rejected" => ("Key rejected", "\u{EA39}", "danger"),
-        "no-credit" => ("No credit", "\u{E7BA}", "warn"),
-        "busy" => ("Busy", "\u{E823}", ""),
-        "blocked" => ("Free models off", "\u{E7BA}", "warn"),
+        "not-added" => ("Not connected", ""),
+        "checking" => ("Checking…", ""),
+        "ready" => ("Connected", "ok"),
+        "rejected" => ("Key rejected", "danger"),
+        "no-credit" => ("No credit", "warn"),
+        "busy" => ("Busy", ""),
+        "blocked" => ("Free models off", "warn"),
         // Before Rust reports statuses: a key is stored, nothing more.
-        "saved" => ("Saved", "\u{E73E}", ""),
-        _ => ("Not checked", "\u{E738}", ""),
+        "saved" => ("Key saved", ""),
+        _ => ("Not checked", ""),
+    }
+}
+
+/// A command-line tool's state in a word, in the same place and the same
+/// grammar as a key service's, and its tone.
+fn cli_word(
+    installed: bool,
+    enabled: bool,
+    signed_in: Option<bool>,
+) -> (&'static str, &'static str) {
+    match (installed, enabled, signed_in) {
+        (false, _, _) => ("Not installed", ""),
+        (true, false, _) => ("Off", ""),
+        (true, true, Some(false)) => ("Not signed in", "danger"),
+        (true, true, _) => ("On", "ok"),
     }
 }
 
@@ -274,27 +290,24 @@ fn set_up(data: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The line under a tool's name, and whether it is a problem.
-fn cli_status(c: &Value, first: bool) -> (String, bool) {
+/// What follows a tool's state under its name: its version and whether it
+/// is signed in. The state word already says "Not signed in" for a tool
+/// that is on, so it is not said twice.
+fn cli_detail(c: &Value) -> String {
     if !flag(c, "installed") {
-        return ("Not installed".into(), false);
+        return String::new();
     }
     let v = text(c, "version");
-    let mut parts = vec![if v.is_empty() {
-        "Installed".to_string()
-    } else {
-        format!("Version {v}")
-    }];
-    let signed = c["signedIn"].as_bool();
-    match signed {
-        Some(true) => parts.push("Signed in".into()),
-        Some(false) => parts.push("Not signed in".into()),
-        None => {}
+    let mut parts = Vec::new();
+    if !v.is_empty() {
+        parts.push(format!("Version {v}"));
     }
-    if first && flag(c, "enabled") {
-        parts.push("Tried first".into());
+    match c["signedIn"].as_bool() {
+        Some(true) => parts.push("Signed in, no key needed".into()),
+        Some(false) if !flag(c, "enabled") => parts.push("Not signed in".into()),
+        _ => {}
     }
-    (parts.join(" · "), signed == Some(false))
+    parts.join(" \u{b7} ")
 }
 
 fn sync_model<T: Clone + 'static>(m: &VecModel<T>, rows: Vec<T>) {
@@ -309,6 +322,20 @@ fn sync_model<T: Clone + 'static>(m: &VecModel<T>, rows: Vec<T>) {
     while m.row_count() > n {
         m.remove(m.row_count() - 1);
     }
+}
+
+/// In the Connect list: OpenRouter, and any service that has a key. The
+/// others wait under Advanced.
+fn in_connect(p: &Prov) -> bool {
+    p.id == "openrouter" || p.has_key
+}
+
+/// Whether a model stays in a picker's list while `needle` (lowercase) is
+/// in its filter field: part of its name or of its id.
+fn shows(needle: &str, m: &ModelInfo) -> bool {
+    needle.is_empty()
+        || m.name.to_lowercase().contains(needle)
+        || m.id.to_lowercase().contains(needle)
 }
 
 fn answers(p: &Prov) -> bool {
@@ -608,7 +635,7 @@ fn view_of(p: &Prov, u: &ProvUi, list: &[Prov]) -> View {
             v.actions = vec![act("test", "Try now", "")];
         }
         "blocked" => {
-            v.msg = "Your OpenRouter privacy setting blocks free models. They're offered on the condition that their providers may keep and train on what they receive, which includes your screen. Turn on \"Free model publication\" to use them, or add credit and pick a paid model.".into();
+            v.msg = "Your OpenRouter privacy setting blocks free models. They're offered on the condition that the companies running them may keep and train on what they receive, which includes your screen. Turn on \"Free model publication\" to use them, or add credit and pick a paid model.".into();
             v.actions = vec![
                 link("Open OpenRouter privacy settings", PRIVACY_URL, true),
                 act("test", "Test again", ""),
@@ -702,7 +729,13 @@ impl SettingsPage {
             p.render_all();
             p.render_providers();
             p.render_models_mode();
-            p.reload_pickers();
+            // The lists of models are fetched when the Models page comes
+            // into view (`page_seen`); until then only what is stored shows.
+            if p.seen("pg-models") {
+                p.reload_pickers();
+            } else {
+                p.sync_pickers();
+            }
             // With no provider yet, the OpenRouter row is open: Connect is
             // the first thing on the page.
             let first = {
@@ -848,7 +881,7 @@ impl SettingsPage {
                 }
                 let u = pv.ui.get(&p.id).cloned().unwrap_or_default();
                 let v = view_of(p, &u, &list);
-                let (word, icon, tone) = status_info(&v.status);
+                let (word, tone) = status_info(&v.status);
                 let inf = info(&p.id);
                 let sub = if p.key_hint.is_empty() {
                     inf.as_ref().map_or("", |i| i.offer).to_string()
@@ -878,7 +911,6 @@ impl SettingsPage {
                     mono: !p.key_hint.is_empty(),
                     sub: sub.into(),
                     word: word.into(),
-                    icon: icon.into(),
                     tone: tone.into(),
                     is_default: def.as_deref() == Some(p.id.as_str()),
                     msg: v.msg.as_str().into(),
@@ -900,6 +932,7 @@ impl SettingsPage {
                     can_up: i > 0 && !v.busy,
                     can_down: i + 1 < n && !v.busy,
                     show_first: i > 0,
+                    main: in_connect(p),
                 });
             }
             pv.row_ids = list.iter().map(|p| p.id.clone()).collect();
@@ -918,6 +951,7 @@ impl SettingsPage {
         }
         self.s().set_ordered(ordered);
         self.cli_provider_picker();
+        self.render_advanced();
         self.render_failover();
         self.render_recipients();
         self.render_model_providers();
@@ -970,13 +1004,70 @@ impl SettingsPage {
                 p.cli_set(&id, json!({ "provider": id.as_str(), "enabled": on }));
             }
         });
-        let me = self.me.clone();
-        s.on_role_pick(move |role, id| {
-            if let Some(p) = me.upgrade() {
-                p.touched();
-                p.role_pick(&role, &id);
+    }
+
+    /// Which list each row is in, what Advanced holds, and Advanced open
+    /// when the open row is inside it.
+    fn render_advanced(&self) {
+        let (more, one_list, open_inside) = {
+            let st = self.st.borrow();
+            let pv = &st.prov;
+            let hidden: Vec<&str> = pv
+                .list
+                .iter()
+                .filter(|p| !in_connect(p))
+                .map(|p| p.id.as_str())
+                .collect();
+            let missing: Vec<String> = cli_list(&st.data, &pv.clis)
+                .iter()
+                .filter(|c| !flag(c, "installed"))
+                .map(|c| text(c, "id"))
+                .collect();
+            let open = self.s().get_open_row().to_string();
+            let open_id = open.strip_prefix("prov-").unwrap_or_default();
+            let inside = !open_id.is_empty()
+                && (hidden.contains(&open_id) || missing.iter().any(|m| m == open_id));
+            (
+                hidden.len() + missing.len(),
+                hidden.is_empty() || hidden.len() == pv.list.len(),
+                inside,
+            )
+        };
+        let s = self.s();
+        s.set_prov_one_list(one_list);
+        s.set_advanced_summary(
+            match more {
+                0 => "What to use when a service is busy".to_string(),
+                1 => "1 more service, and what to use when one is busy".to_string(),
+                n => format!("{n} more services, and what to use when one is busy"),
             }
-        });
+            .into(),
+        );
+        if open_inside {
+            s.set_prov_advanced(true);
+        }
+    }
+
+    /// A job's picker, for its keys: "Automatic", then every service that
+    /// is set up.
+    pub(super) fn role_rows(&self, role: &str) -> Vec<(bool, String, String)> {
+        let st = self.st.borrow();
+        let m = &st.prov.role_model;
+        (0..m.row_count())
+            .filter_map(|i| m.row_data(i))
+            .find(|r| r.role.as_str() == role)
+            .map(|r| {
+                (0..r.rows.row_count())
+                    .filter_map(|i| r.rows.row_data(i))
+                    .map(|o| (false, o.id.to_string(), o.name.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The service a job has picked, "" for Automatic.
+    pub(super) fn role_checked(&self, role: &str) -> String {
+        text(&self.st.borrow().data["roleProviders"], role)
     }
 
     fn render_cli(&self) {
@@ -994,13 +1085,17 @@ impl SettingsPage {
                     let u = pv.cli_ui.get(&id).cloned().unwrap_or_default();
                     let installed = flag(c, "installed");
                     let enabled = flag(c, "enabled");
-                    let (status, danger) = cli_status(c, first == id);
+                    let (word, tone) = cli_word(installed, enabled, c["signedIn"].as_bool());
                     SetCliRow {
                         name: provider_name(&id, &list).into(),
                         installed,
                         enabled,
-                        status: status.into(),
-                        status_danger: danger && enabled,
+                        word: word.into(),
+                        tone: tone.into(),
+                        detail: cli_detail(c).into(),
+                        // The first ready service answers: the same pill
+                        // a key service carries.
+                        first: installed && enabled && first == id,
                         path: text(c, "path").into(),
                         how: if installed { "" } else { cli_how(&id) }.into(),
                         show_first: installed && enabled && first != id,
@@ -1023,7 +1118,7 @@ impl SettingsPage {
                         header: false,
                         id: SharedString::new(),
                         name: "Automatic".into(),
-                        detail: "The first ready provider in the order above".into(),
+                        detail: "The first ready service in the order above".into(),
                         checked: current.is_empty(),
                     }];
                     for id in &ready {
@@ -1065,9 +1160,11 @@ impl SettingsPage {
             let st = self.st.borrow();
             (st.prov.cli_model.clone(), st.prov.role_model.clone())
         };
+        let found = rows.iter().any(|r| r.installed);
         sync_model(&clis, rows);
         sync_model(&role_model, roles);
         self.s().set_cli_checking(checking);
+        self.s().set_cli_found(found);
     }
 
     /// Runs a host call on the runtime and hands its answer to `then` on
@@ -1288,7 +1385,7 @@ impl SettingsPage {
 
     /// `settings:set-role`: the provider a job tries first, or back to the
     /// order (`id` empty).
-    fn role_pick(&self, role: &str, id: &str) {
+    pub(super) fn role_pick(&self, role: &str, id: &str) {
         let provider = if id.is_empty() {
             Value::Null
         } else {
@@ -2077,7 +2174,7 @@ impl SettingsPage {
     pub(super) fn render_key_storage(&self) {
         let ks = text(&self.st.borrow().data, "keyStorage");
         let t = match ks.as_str() {
-            "encrypted" => "Keys are encrypted with your Windows account and only sent to their own provider.",
+            "encrypted" => "Keys are encrypted with your Windows account and only sent to the service each belongs to.",
             "plain" => "Windows couldn't provide a key store, so keys are saved unencrypted in your Aevaleron settings file. Anyone signed in to this Windows account can read them.",
             _ => "",
         };
@@ -2110,11 +2207,11 @@ impl SettingsPage {
             }
         };
         let first = match names.len() {
-            0 => "Nothing is sent until a provider is ready. Then asking sends your question and a screenshot, or the window's text, to it.".to_string(),
+            0 => "Nothing is sent until a service is ready. Then asking sends your question and a screenshot, or the window's text, to it.".to_string(),
             1 => format!("Asking sends your question and a screenshot, or the window's text, to {}.", names[0]),
-            _ => format!("Asking sends your question and a screenshot, or the window's text, to the first ready provider: {}.", names.join(", then ")),
+            _ => format!("Asking sends your question and a screenshot, or the window's text, to the first ready service: {}.", names.join(", then ")),
         };
-        self.s().set_recipients(format!("{first} Tasks send one each step. Free models are offered on the condition that their providers may keep and train on what they receive. Paid models don't.").into());
+        self.s().set_recipients(format!("{first} Tasks send one each step. Free models are offered on the condition that the companies running them may keep and train on what they receive. Paid models don't.").into());
     }
 
     // ---------------------------------------------------------- models
@@ -2333,6 +2430,7 @@ impl SettingsPage {
     pub(super) fn sync_pickers(&self) {
         let brain_on = flag(&self.st.borrow().data, "brainEnabled");
         let s = self.s();
+        let open = s.get_combo_open().to_string();
         let mut brain_label = String::new();
         for cid in ["model", "brain", "agent"] {
             let view = {
@@ -2371,8 +2469,18 @@ impl SettingsPage {
                     None if !pk.loaded => "Loading…".into(),
                     None => "Not set".into(),
                 };
+                let needle = if open == cid {
+                    st.filter.trim().to_lowercase()
+                } else {
+                    String::new()
+                };
                 let mut rows = Vec::new();
                 for (g, models) in &pk.groups {
+                    let models: Vec<&ModelInfo> =
+                        models.iter().filter(|m| shows(&needle, m)).collect();
+                    if models.is_empty() {
+                        continue;
+                    }
                     rows.push(SetComboRow {
                         header: true,
                         id: SharedString::new(),
@@ -2445,9 +2553,14 @@ impl SettingsPage {
     /// The rows of a model picker, for its keys.
     pub(super) fn model_rows(&self, cid: &str) -> Vec<(bool, String, String)> {
         let st = self.st.borrow();
+        let needle = st.filter.trim().to_lowercase();
         let mut out = Vec::new();
         if let Some(pk) = st.prov.pickers.get(cid) {
             for (g, models) in &pk.groups {
+                let models: Vec<&ModelInfo> = models.iter().filter(|m| shows(&needle, m)).collect();
+                if models.is_empty() {
+                    continue;
+                }
                 out.push((true, String::new(), g.clone()));
                 for m in models {
                     out.push((false, m.id.clone(), m.name.clone()));
@@ -2561,4 +2674,62 @@ async fn test_flow(me: std::rc::Weak<SettingsPage>, id: String) {
     p.apply_test(&id, &r);
     p.render_providers();
     p.announce_status(&id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_service_row_says_its_state_in_a_word() {
+        // A key service and a command-line tool read the same way: a word
+        // under the name, with the same tones.
+        assert_eq!(status_info("not-added"), ("Not connected", ""));
+        assert_eq!(status_info("ready"), ("Connected", "ok"));
+        assert_eq!(status_info("rejected"), ("Key rejected", "danger"));
+        assert_eq!(status_info("saved"), ("Key saved", ""));
+        assert_eq!(status_info("something new"), ("Not checked", ""));
+        assert_eq!(cli_word(false, false, None), ("Not installed", ""));
+        // Switched on in the store but not on this PC: still not installed.
+        assert_eq!(cli_word(false, true, Some(true)), ("Not installed", ""));
+        assert_eq!(cli_word(true, false, Some(true)), ("Off", ""));
+        assert_eq!(cli_word(true, true, Some(true)), ("On", "ok"));
+        assert_eq!(cli_word(true, true, None), ("On", "ok"));
+        assert_eq!(
+            cli_word(true, true, Some(false)),
+            ("Not signed in", "danger")
+        );
+        // No state is empty: the head always has a word to show.
+        for s in [
+            "not-added",
+            "checking",
+            "ready",
+            "rejected",
+            "no-credit",
+            "busy",
+            "blocked",
+            "saved",
+            "unchecked",
+        ] {
+            assert!(!status_info(s).0.is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_tools_detail_does_not_repeat_its_state() {
+        let tool = |enabled: bool, signed: Value| json!({ "installed": true, "enabled": enabled, "version": "2.1.0", "signedIn": signed });
+        assert_eq!(
+            cli_detail(&tool(true, json!(true))),
+            "Version 2.1.0 \u{b7} Signed in, no key needed"
+        );
+        // On and signed out: the word says "Not signed in" already.
+        assert_eq!(cli_detail(&tool(true, json!(false))), "Version 2.1.0");
+        // Off and signed out: the word is "Off", so the detail says it.
+        assert_eq!(
+            cli_detail(&tool(false, json!(false))),
+            "Version 2.1.0 \u{b7} Not signed in"
+        );
+        assert_eq!(cli_detail(&tool(true, Value::Null)), "Version 2.1.0");
+        assert_eq!(cli_detail(&json!({ "installed": false })), "");
+    }
 }

@@ -1,11 +1,13 @@
 // The buddy (renderer/buddy.html, cursor-buddy.css): a soft rounded pointer
 // in the accent whose tip sits on the target pixel, and the card beside it,
-// or a tour card on its own. The window spans the display and is
-// see-through; Rust makes it click-through except while the pointer is over
-// the card. Positions are Rust's (overlays.rs): the tip and the card's
+// or a tour card on its own. The card is thin glass: its plate carries the
+// rim and the soft shadow, so it has no outline of its own. The window
+// spans the display and is see-through; Rust makes it click-through except
+// while the pointer is over the card. Positions are Rust's (overlays.rs): the tip and the card's
 // top-left, in this window's logical px.
 
-import { Theme, Glyph, IconButton, Button } from "theme.slint";
+import { Theme, Motion, Glyph, IconButton, Button } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 
 export struct BuddyAction {
     label: string,
@@ -49,11 +51,12 @@ export component BuddyWindow inherits Window {
     callback card-move(length, length);
     callback card-up(length, length);
 
-    property <duration> fade: Theme.reduced-motion ? 0ms : root.done ? 360ms : 180ms;
+    // The session's end is a slow goodbye; everything else shows briskly.
+    property <duration> fade: root.done ? Theme.arrive : Theme.reveal;
     // The card settles the last few pixels into place as it fades in, so it
     // arrives rather than blinks on; it leaves where it is.
-    property <length> rise: root.card-shown ? 0px : 8px;
-    animate rise { duration: Theme.reduced-motion ? 0ms : 220ms; easing: cubic-bezier(0.32, 0.72, 0, 1); }
+    property <length> rise: root.card-shown ? 0px : Theme.rise;
+    animate rise { duration: Theme.morph; easing: Motion.glide; }
 
     Image {
         x: root.tip-x - 5.38px;
@@ -61,27 +64,28 @@ export component BuddyWindow inherits Window {
         width: 32px;
         height: 36px;
         source: root.arrow;
+        // A picture of the pointer: nothing for a screen reader to name.
+        accessible-role: none;
         visible: !root.away;
         opacity: root.arrow-shown && !root.done ? 1 : 0;
-        animate opacity { duration: root.fade; }
+        animate opacity { duration: root.fade; easing: Motion.ease-out; }
     }
 
-    card := Rectangle {
+    card := GlassSurface {
+        slot: 0;
+        radius: Theme.r-tray;
+        on: !root.away;
         x: root.card-x;
         y: root.card-y + root.rise;
         width: min(300px * Theme.text-scale, max(200px, body.preferred-width));
         height: body.preferred-height;
         visible: !root.away;
         opacity: root.card-shown && !root.done ? 1 : 0;
-        animate opacity { duration: root.fade; }
-        border-radius: Theme.r-sheet;
-        background: Theme.raised;
-        // The paper edge and a soft warm shadow, like every other window.
-        border-width: 1px;
-        border-color: Theme.hairline;
-        drop-shadow-blur: 18px;
-        drop-shadow-offset-y: 4px;
-        drop-shadow-color: #5A3A3A2B;
+        animate opacity { duration: root.fade; easing: Motion.ease-out; }
+        // One named group: the words, then its buttons.
+        accessible-role: groupbox;
+        accessible-label: root.message;
+        accessible-description: root.hint;
 
         // Drag anywhere on the card but its buttons; a press that never
         // moved is a click (overlays.rs).
@@ -106,18 +110,19 @@ export component BuddyWindow inherits Window {
         body := VerticalLayout {
             padding: Theme.sp-4;
             padding-bottom: root.actions.length > 0 ? Theme.sp-3 : Theme.sp-4;
+            spacing: Theme.sp-1;
 
             // Progress as pips, in a row of its own only when there are steps.
             if root.pip-index >= 0 && root.pip-count >= 2: HorizontalLayout {
                 alignment: start;
                 spacing: Theme.sp-1;
-                padding-bottom: Theme.sp-2;
+                padding-bottom: Theme.sp-1;
                 for pip[i] in root.pip-count: Rectangle {
                     width: i == root.pip-index ? 16px : 6px;
                     height: 6px;
                     border-radius: 3px;
                     background: i == root.pip-index ? Theme.label : Theme.fill-3;
-                    animate width { duration: Theme.morph; }
+                    animate width { duration: Theme.morph; easing: Motion.glide; }
                 }
             }
 
@@ -126,32 +131,23 @@ export component BuddyWindow inherits Window {
 
                 Text {
                     text: root.message;
-                    font-size: Theme.row;
+                    font-size: Theme.t-small;
                     color: Theme.label;
                     wrap: word-wrap;
                     vertical-alignment: top;
                     horizontal-stretch: 1;
                 }
 
-                // The agent's card narrates and has no close: Esc and the
-                // trail's Stop end a run.
-                if root.kind != "agent": VerticalLayout {
-                    alignment: start;
-                    IconButton {
-                        glyph: Glyph.close;
-                        tip: "Dismiss the pointer";
-                        size: 28px * Theme.text-scale;
-                        glyph-size: 10px;
-                        clicked => {
-                            root.dismiss();
-                        }
-                    }
+                // Room for the close button, which sits in the card's
+                // corner (below), not in this row.
+                if root.kind != "agent": Rectangle {
+                    width: Theme.target * Theme.text-scale - Theme.sp-2;
                 }
             }
 
             if root.hint != "": Text {
                 text: root.hint;
-                font-size: Theme.meta;
+                font-size: Theme.t-caption;
                 color: Theme.label-2;
                 wrap: word-wrap;
             }
@@ -159,25 +155,34 @@ export component BuddyWindow inherits Window {
             if root.actions.length > 0: HorizontalLayout {
                 alignment: end;
                 spacing: Theme.sp-2;
-                padding-top: Theme.sp-3;
-                for act[i] in root.actions: Rectangle {
-                    min-width: btn.min-width + 4px;
-                    height: btn.height + 4px;
-                    border-radius: self.height / 2;
-                    border-width: root.focus-index == i ? 2px : 0px;
-                    border-color: Theme.focus-ring;
-
-                    btn := Button {
-                        x: 2px;
-                        y: 2px;
-                        width: parent.width - 4px;
-                        text: act.label;
-                        prominent: act.primary;
-                        clicked => {
-                            root.action(i);
-                        }
+                padding-top: Theme.sp-2;
+                // The keyboard is on one of them while the card has focus:
+                // the button draws the shared focus ring.
+                for act[i] in root.actions: Button {
+                    text: act.label;
+                    prominent: act.primary;
+                    focusable: false;
+                    focused: root.focus-index == i;
+                    clicked => {
+                        root.action(i);
                     }
                 }
+            }
+        }
+
+        // The close button, in the top right corner, 8 px from both edges,
+        // wherever the words start (a row of pips may come first). The
+        // agent's card narrates and has no close: Esc and the trail's Stop
+        // end a run.
+        if root.kind != "agent": IconButton {
+            x: parent.width - self.width - Theme.sp-2;
+            y: Theme.sp-2;
+            glyph: Glyph.close;
+            tip: "Dismiss the pointer";
+            size: Theme.target * Theme.text-scale;
+            glyph-size: 10px;
+            clicked => {
+                root.dismiss();
             }
         }
     }

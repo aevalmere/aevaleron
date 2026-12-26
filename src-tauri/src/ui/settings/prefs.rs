@@ -13,26 +13,26 @@ use crate::ui::{SetChoice, SetShortcutRow};
 
 /// The global shortcuts, in the order the page lists them.
 const SHORTCUTS: [(&str, &str); 5] = [
-    ("captureQuery", "Ask or do"),
+    ("captureQuery", "Open the bar"),
     ("captureRegion", "Ask about an area"),
     ("copyRegionText", "Copy text from screen"),
-    ("agentTask", "Do a task"),
-    ("toggleVisibility", "Hide or show the overlay"),
+    ("agentTask", "Open the bar for a task"),
+    ("toggleVisibility", "Hide or show Aevaleron"),
 ];
 
 /// What each way of asking does, in the row's summary and under the choice.
 fn permission(p: &str) -> (&'static str, &'static str) {
     match p {
         "risky" => (
-            "Asks for risky steps",
+            "Asks before risky steps",
             "Anything that could send, delete, buy or run something waits for you to allow it.",
         ),
         "every" => (
-            "Asks before every action",
+            "Asks before every step",
             "Every click and every key waits for you to allow it.",
         ),
         _ => (
-            "Automatic",
+            "A safety check decides",
             "A safety check reads each risky step against what you asked for. It runs the step when it is clearly part of your request, blocks it when it works against you, and asks you when it is not sure. Money, passwords, sign-ins, installs and command lines always ask you.",
         ),
     }
@@ -360,7 +360,9 @@ impl SettingsPage {
                     } else if set.is_empty() {
                         "Not set".into()
                     } else {
-                        set.as_str().into()
+                        // The chord is stored as "Super+..."; the key is
+                        // called Win everywhere a person reads it.
+                        set.replace("Super", "Win").into()
                     },
                     empty: !now && set.is_empty(),
                     warn: if taken {
@@ -420,6 +422,9 @@ impl SettingsPage {
 
     fn end_capture(&self) {
         self.st.borrow_mut().capturing = None;
+        // The unused shortcuts on offer were for the row being changed:
+        // they go with it.
+        self.s().set_free(ModelRc::default());
         self.render_shortcuts();
         self.send("shortcuts:capture-mode", json!({ "on": false }));
     }

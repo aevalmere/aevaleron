@@ -1,0 +1,721 @@
+// Settings' Coding agents page (lane L7): everything Aevalsistant's own
+// settings window offered, in one place. The master switch is on the page
+// face; under it the agents and chat apps that are watched, the apps that
+// count as work, keep awake (with "Keep awake now" and what holds the PC
+// awake), what agents may do, notifications, the chime, the time worked,
+// and replacing Aevalsistant. src/ui/settings/agents.rs drives it.
+
+import { Theme, Motion, Glyph } from "theme.slint";
+import { SettingsState } from "settings-state.slint";
+import { PageTitle, SectionTitle, Group, Note, RowNote, Switch, SwitchRow, Segments, TextField, TextButton, Button, Disclosure, FaceRow, StackRow, ListOption } from "settings-widgets.slint";
+
+// The app picker: a search field over the apps that are open. Apps with a
+// window come first; typing also finds programs with no window. A press
+// (or Enter on the marked row) adds or removes the app at once.
+component AppPicker inherits Rectangle {
+    property <int> epoch: SettingsState.picker-epoch;
+    property <length> want: SettingsState.picker-scroll;
+    property <length> row-h: 44px * Theme.text-scale;
+    background: Theme.raised;
+    border-radius: Theme.r-card;
+    drop-shadow-blur: Theme.shadow-soft-blur;
+    drop-shadow-offset-y: Theme.shadow-soft-y;
+    drop-shadow-color: Theme.shadow-soft;
+
+    function keep() {
+        fl.content-y = max(min(0px, fl.height - fl.content-height), min(0px, fl.height / 2 - root.want));
+    }
+    changed want => {
+        root.keep();
+    }
+    changed epoch => {
+        search.set-text("");
+    }
+
+    VerticalLayout {
+        padding: Theme.sp-1;
+        spacing: Theme.sp-1;
+        search := TextField {
+            label: "Search open apps";
+            placeholder: "Search open apps";
+            quiet: true;
+            init => {
+                self.focus-field();
+            }
+            edited(t) => {
+                SettingsState.text-edited("app-search", t);
+            }
+        }
+        Rectangle {
+            height: min(max(root.row-h, list.preferred-height), 264px * Theme.text-scale);
+            clip: true;
+            fl := Flickable {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                content-width: self.width;
+                content-height: list.preferred-height;
+                list := VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: fl.width;
+                    for r[i] in SettingsState.picker-rows: ListOption {
+                        height: root.row-h;
+                        name: r.name;
+                        detail: r.detail;
+                        trailing: r.checked ? "Added" : "";
+                        checked: r.checked;
+                        marked: i == SettingsState.picker-mark;
+                        clicked => {
+                            SettingsState.act("app-toggle", r.id);
+                        }
+                    }
+                    if SettingsState.picker-rows.length == 0: Rectangle {
+                        height: root.row-h;
+                        Text {
+                            x: Theme.sp-3;
+                            height: parent.height;
+                            text: SettingsState.picker-loading ? "Looking at what is open…" : "No open app matches.";
+                            font-size: Theme.row;
+                            color: Theme.label-3;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: Theme.sp-3;
+            spacing: Theme.sp-3;
+            Note {
+                text: "Enter adds or removes the marked app. Esc closes.";
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            TextButton {
+                text: "Done";
+                clicked => {
+                    SettingsState.act("app-picker", "close");
+                }
+            }
+        }
+    }
+}
+
+export component WatchPage inherits VerticalLayout {
+    spacing: Theme.sp-3;
+    PageTitle {
+        text: "Coding agents";
+        lede: "Keeps this PC awake while Claude Code, Codex and other coding agents work, and tells you when one finishes or needs you.";
+    }
+    Group {
+        SwitchRow {
+            text: "Watch my coding agents";
+            says: SettingsState.watch-live;
+            checked: SettingsState.watch;
+            toggled(v) => {
+                SettingsState.toggle("watch", v);
+            }
+        }
+    }
+    if !SettingsState.watch: RowNote {
+        text: "Turning this on adds one line to each agent's own settings file, which tells the agent to report to Aevaleron when it starts, stops or needs you. A copy of the file is saved beside it first. Turning it off takes the lines out again. Nothing about your sessions leaves this PC.";
+    }
+
+    // A sleep, restart or shutdown an agent asked for, counting down.
+    if SettingsState.countdown-line != "": Group {
+        FaceRow {
+            title: SettingsState.countdown-line;
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        SettingsState.act("watch-cancel", "");
+                    }
+                }
+            }
+        }
+    }
+
+    // Replacing Aevalsistant: what is still on this PC, what the button
+    // does and every file it changes, the button under them (Replace, or
+    // Undo replace once it is done), and how each step went.
+    if SettingsState.takeover-shown: Group {
+        VerticalLayout {
+            padding: Theme.sp-3;
+            spacing: Theme.sp-2;
+            Text {
+                text: "Replace Aevalsistant";
+                font-size: Theme.row;
+                color: Theme.label;
+                wrap: word-wrap;
+            }
+            Text {
+                text: SettingsState.takeover-line;
+                font-size: Theme.meta;
+                color: Theme.label-2;
+                wrap: word-wrap;
+            }
+            for d in SettingsState.takeover-does: Text {
+                text: d;
+                font-size: Theme.meta;
+                color: Theme.label-2;
+                wrap: word-wrap;
+            }
+            if SettingsState.takeover-files.length > 0: VerticalLayout {
+                spacing: 2px;
+                padding-left: Theme.sp-3;
+                for f in SettingsState.takeover-files: Text {
+                    text: f;
+                    font-size: Theme.meta;
+                    font-family: Theme.mono;
+                    color: Theme.label;
+                    overflow: elide;
+                }
+            }
+            if SettingsState.takeover-button != "": HorizontalLayout {
+                alignment: start;
+                padding-top: Theme.sp-2;
+                Button {
+                    text: SettingsState.takeover-busy ? "Working…" : SettingsState.takeover-button;
+                    prominent: SettingsState.takeover-button == "Replace Aevalsistant";
+                    enabled: !SettingsState.takeover-busy;
+                    clicked => {
+                        SettingsState.act("takeover", "");
+                    }
+                }
+            }
+        }
+        for s in SettingsState.takeover-steps: FaceRow {
+            title: s.name;
+            note: s.note;
+            note-danger: s.error;
+            Text {
+                text: s.error ? "Failed" : s.on ? "Done" : "Skipped";
+                font-size: Theme.meta;
+                font-weight: 600;
+                color: s.error ? Theme.danger : s.on ? Theme.accent-text : Theme.label-3;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if SettingsState.watch: VerticalLayout {
+        spacing: Theme.sp-3;
+
+        SectionTitle {
+            text: "Watch these";
+        }
+        Group {
+            for a in SettingsState.watch-agents: SwitchRow {
+                text: a.name;
+                says: a.note;
+                says-error: a.error;
+                checked: a.on;
+                toggled(v) => {
+                    SettingsState.toggle("agent:" + a.id, v);
+                }
+            }
+            if SettingsState.watch-status != "": RowNote {
+                text: SettingsState.watch-status;
+                tone: SettingsState.watch-status-error ? "danger" : "";
+            }
+            SwitchRow {
+                text: "Claude and ChatGPT desktop apps";
+                says: SettingsState.chats-status != "" ? SettingsState.chats-status : "Tells you when a reply finishes while you are in another app.";
+                says-error: SettingsState.chats-status != "";
+                checked: SettingsState.chats;
+                toggled(v) => {
+                    SettingsState.toggle("chats", v);
+                }
+            }
+            SwitchRow {
+                text: "Freebuff";
+                says: "Chats in the Freebuff desktop app count as agents.";
+                checked: SettingsState.freebuff;
+                toggled(v) => {
+                    SettingsState.toggle("freebuff", v);
+                }
+            }
+        }
+
+        SectionTitle {
+            text: "Apps that count as work";
+        }
+        Group {
+            SwitchRow {
+                text: "Stay awake while these apps are open";
+                says: SettingsState.apps-summary;
+                checked: SettingsState.watch-apps-on;
+                toggled(v) => {
+                    SettingsState.toggle("watchAppsOn", v);
+                }
+            }
+            for a in SettingsState.watch-apps: FaceRow {
+                title: a.name;
+                note: a.note;
+                VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "Remove";
+                        danger: true;
+                        clicked => {
+                            SettingsState.act("app-remove", a.id);
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Switch {
+                        label: a.name;
+                        checked: a.on;
+                        enabled: SettingsState.watch-apps-on;
+                        toggled(v) => {
+                            SettingsState.toggle("app:" + a.id, v);
+                        }
+                    }
+                }
+            }
+            FaceRow {
+                title: "Add an app";
+                note: "A render, a build, a download: any program that should keep this PC awake while it is open.";
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: SettingsState.picker-open ? "Close" : "Choose…";
+                        clicked => {
+                            SettingsState.act("app-picker", SettingsState.picker-open ? "close" : "open");
+                        }
+                    }
+                }
+            }
+            if SettingsState.picker-open: VerticalLayout {
+                padding: Theme.sp-2;
+                padding-top: 0px;
+                AppPicker { }
+            }
+        }
+
+        SectionTitle {
+            text: "Keep awake";
+        }
+        Group {
+            SwitchRow {
+                text: "Keep this PC awake while agents work";
+                says: SettingsState.awake-note;
+                checked: SettingsState.keep-awake;
+                toggled(v) => {
+                    SettingsState.toggle("keepAwake", v);
+                }
+            }
+            SwitchRow {
+                text: "Keep the screen on too";
+                checked: SettingsState.display-on;
+                enabled: SettingsState.keep-awake;
+                toggled(v) => {
+                    SettingsState.toggle("displayOn", v);
+                }
+            }
+            if SettingsState.has-lid: SwitchRow {
+                text: "Keep working with the lid closed";
+                says: "If the lid is still shut a minute after the last agent stops, the PC does what your own lid setting says.";
+                checked: SettingsState.lid-awake;
+                enabled: SettingsState.keep-awake;
+                toggled(v) => {
+                    SettingsState.toggle("lidAwake", v);
+                }
+            }
+            hold-row := Disclosure {
+                rid: "sec-watch-awake";
+                title: "Keep awake for a set time";
+                summary: SettingsState.hold-summary;
+                if hold-row.alive: VerticalLayout {
+                    spacing: Theme.sp-3;
+                    Segments {
+                        group: "hold-length";
+                        choices: SettingsState.hold-lengths;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.sp-3;
+                        alignment: start;
+                        Button {
+                            text: "Start";
+                            prominent: true;
+                            clicked => {
+                                SettingsState.act("hold-start", "");
+                            }
+                        }
+                    }
+                    if SettingsState.hold-status != "": Note {
+                        text: SettingsState.hold-status;
+                        tone: SettingsState.hold-status-error ? "danger" : "";
+                    }
+                    if SettingsState.holds.length > 0: VerticalLayout {
+                        Text {
+                            text: "Keeping this PC awake now";
+                            font-size: Theme.meta;
+                            font-weight: 600;
+                            color: Theme.label-2;
+                            height: 24px * Theme.text-scale;
+                            vertical-alignment: center;
+                        }
+                        for h in SettingsState.holds: HorizontalLayout {
+                            spacing: Theme.sp-3;
+                            min-height: 44px * Theme.text-scale;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text {
+                                    text: h.name;
+                                    font-size: Theme.row;
+                                    color: Theme.label;
+                                    overflow: elide;
+                                }
+                                if h.note != "": Text {
+                                    text: h.note;
+                                    font-size: Theme.meta;
+                                    color: Theme.label-3;
+                                    overflow: elide;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Release";
+                                    clicked => {
+                                        SettingsState.act("hold-release", h.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if SettingsState.holds.length == 0: Note {
+                        text: "Nothing is holding this PC awake by request. An agent can ask with a command, and its request shows here.";
+                    }
+                }
+            }
+        }
+
+        SectionTitle {
+            text: "What coding agents may do";
+        }
+        Group {
+            SwitchRow {
+                text: "Keep this PC awake when they ask";
+                says: "For work that goes on after the agent stops, such as a build or a download.";
+                checked: SettingsState.agent-awake;
+                toggled(v) => {
+                    SettingsState.toggle("agentAwake", v);
+                }
+            }
+            SwitchRow {
+                text: "Put this PC to sleep";
+                says: "You get 15 seconds to cancel. Only when no other agent or app is still working.";
+                checked: SettingsState.agent-sleep;
+                toggled(v) => {
+                    SettingsState.toggle("agentSleep", v);
+                }
+            }
+            SwitchRow {
+                text: "Restart or shut down this PC";
+                says: "You get a minute to cancel.";
+                checked: SettingsState.agent-power;
+                toggled(v) => {
+                    SettingsState.toggle("agentPower", v);
+                }
+            }
+            SwitchRow {
+                text: "Also when I am away";
+                says: "Lets an agent's sleep, restart or shutdown go ahead with nobody at the keyboard to cancel it. When this is off, the agent is refused until you are back.";
+                checked: SettingsState.agent-power-away;
+                toggled(v) => {
+                    SettingsState.toggle("agentPowerAway", v);
+                }
+            }
+            SwitchRow {
+                text: "Tell Claude Code how to ask";
+                says: "Keeps a short guide in the CLAUDE.md file in your .claude folder. A copy of the file is saved first.";
+                checked: SettingsState.agent-guide;
+                toggled(v) => {
+                    SettingsState.toggle("agentGuide", v);
+                }
+            }
+        }
+
+        SectionTitle {
+            text: "Notifications";
+        }
+        Group {
+            StackRow {
+                title: "Notify me";
+                note: SettingsState.notify-note;
+                Segments {
+                    group: "notify-mode";
+                    choices: SettingsState.notify-modes;
+                }
+            }
+            cards-row := Disclosure {
+                rid: "sec-watch-cards";
+                title: "When and how";
+                summary: SettingsState.cards-summary;
+                if cards-row.alive: VerticalLayout {
+                    spacing: Theme.sp-1;
+                    StackRow {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        title: "Only when the agent worked at least";
+                        Segments {
+                            group: "min-turn";
+                            choices: SettingsState.min-turns;
+                            enabled: SettingsState.notify-any;
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Only when I am away from that window";
+                        says: "No notification for the agent whose window is already in front.";
+                        checked: SettingsState.notify-away;
+                        enabled: SettingsState.notify-any;
+                        toggled(v) => {
+                            SettingsState.toggle("notifyAway", v);
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Remind me while an agent still needs me";
+                        checked: SettingsState.remind;
+                        enabled: SettingsState.notify-needs;
+                        toggled(v) => {
+                            SettingsState.toggle("remind", v);
+                        }
+                    }
+                    if SettingsState.remind: StackRow {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        title: "Remind me every";
+                        Segments {
+                            group: "remind-after";
+                            choices: SettingsState.remind-afters;
+                            enabled: SettingsState.notify-needs;
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Also when background agents finish";
+                        checked: SettingsState.notify-bg-done;
+                        enabled: SettingsState.notify-done;
+                        toggled(v) => {
+                            SettingsState.toggle("notifyBackgroundDone", v);
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Also when a background agent needs me";
+                        says: "Background means a helper an agent starts, a session another agent started, and work an agent takes up on its own.";
+                        checked: SettingsState.notify-bg-needs;
+                        enabled: SettingsState.notify-needs;
+                        toggled(v) => {
+                            SettingsState.toggle("notifyBackgroundNeedsYou", v);
+                        }
+                    }
+                    StackRow {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        title: "Stays on screen";
+                        note: "Short is about 5 seconds, Normal 8 (10 when an agent needs you), Long 14. The count waits while you are away from the keyboard.";
+                        Segments {
+                            group: "card-time";
+                            choices: SettingsState.card-times;
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Open on hover to read the whole message";
+                        checked: SettingsState.expand-hover;
+                        toggled(v) => {
+                            SettingsState.toggle("expandOnHover", v);
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "Alt+Tab jumps to the agent while its notification is up";
+                        checked: SettingsState.alt-tab;
+                        toggled(v) => {
+                            SettingsState.toggle("altTab", v);
+                        }
+                    }
+                    SwitchRow {
+                        inset: true;
+                        text: "List an agent's helpers under its session";
+                        checked: SettingsState.show-children;
+                        toggled(v) => {
+                            SettingsState.toggle("showChildren", v);
+                        }
+                    }
+                    Note {
+                        text: "A notification drops from the top of the screen you are on. It never takes the keyboard from the app you are in, and stays out of screenshots and screen sharing. Click it to go to the agent, right-click to put it away.";
+                    }
+                }
+            }
+            FaceRow {
+                title: "Try it";
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Show a test notification";
+                        enabled: SettingsState.test-enabled;
+                        clicked => {
+                            SettingsState.act("watch-test", "");
+                        }
+                    }
+                }
+            }
+        }
+
+        SectionTitle {
+            text: "Sound";
+        }
+        Group {
+            sound-row := Disclosure {
+                rid: "sec-watch-sound";
+                title: "Play a chime";
+                summary: SettingsState.sound-summary;
+                has-switch: true;
+                checked: SettingsState.sound;
+                toggled(v) => {
+                    SettingsState.toggle("sound", v);
+                }
+                if sound-row.alive: VerticalLayout {
+                    spacing: Theme.sp-1;
+                    StackRow {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        title: "Style";
+                        Segments {
+                            group: "sound-style";
+                            choices: SettingsState.sound-styles;
+                        }
+                    }
+                    StackRow {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        title: "Volume";
+                        Segments {
+                            group: "sound-volume";
+                            choices: SettingsState.volumes;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.sp-2;
+                        alignment: start;
+                        Button {
+                            text: "Hear the finished chime";
+                            clicked => {
+                                SettingsState.act("chime", "done");
+                            }
+                        }
+                        Button {
+                            text: "Hear the needs-you chime";
+                            clicked => {
+                                SettingsState.act("chime", "needs");
+                            }
+                        }
+                    }
+                    Note {
+                        text: "Silent while Windows says you are presenting or in a full-screen app.";
+                    }
+                }
+            }
+        }
+
+        SectionTitle {
+            text: "Time worked";
+        }
+        Group {
+            FaceRow {
+                title: "Today";
+                Text {
+                    text: SettingsState.time-today;
+                    font-size: Theme.row;
+                    color: Theme.label-2;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+            FaceRow {
+                title: "All time";
+                Text {
+                    text: SettingsState.time-total;
+                    font-size: Theme.row;
+                    color: Theme.label-2;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+            time-row := Disclosure {
+                rid: "sec-watch-time";
+                title: "By agent and app";
+                summary: SettingsState.time-rows.length == 0 ? "Nothing yet" : "";
+                if time-row.alive: VerticalLayout {
+                    spacing: Theme.sp-2;
+                    for t in SettingsState.time-rows: HorizontalLayout {
+                        spacing: Theme.sp-3;
+                        min-height: 32px * Theme.text-scale;
+                        Text {
+                            text: t.name;
+                            font-size: Theme.row;
+                            color: Theme.label;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: t.exe;
+                            font-size: Theme.meta;
+                            color: Theme.label-3;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    if !SettingsState.time-confirm: HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: "Reset times";
+                            enabled: SettingsState.time-rows.length > 0;
+                            clicked => {
+                                SettingsState.act("time-reset", "ask");
+                            }
+                        }
+                    }
+                    if SettingsState.time-confirm: HorizontalLayout {
+                        spacing: Theme.sp-2;
+                        Text {
+                            text: "Forget every time counted so far?";
+                            font-size: Theme.row;
+                            color: Theme.label;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                        Button {
+                            text: "Reset";
+                            danger: true;
+                            clicked => {
+                                SettingsState.act("time-reset", "yes");
+                            }
+                        }
+                        Button {
+                            text: "Keep";
+                            clicked => {
+                                SettingsState.act("time-reset", "no");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

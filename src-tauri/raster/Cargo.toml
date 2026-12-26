@@ -1,0 +1,15 @@
+[package]
+name = "aeval-raster"
+version = "0.1.0"
+description = "Aevaleron's frame drawing: the window pixel and the software renderer's inner loops, built at full speed"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# The same Slint as the app (Cargo unifies the features), and nothing else.
+[dependencies]
+slint = { version = "1.19", default-features = false, features = [
+  "std",
+  "compat-1-2",
+  "renderer-software",
+] }

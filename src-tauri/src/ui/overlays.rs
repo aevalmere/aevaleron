@@ -138,6 +138,8 @@ pub struct VoicePillPage {
 impl VoicePillPage {
     pub fn new(label: &str, spec: Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, VoicePillWindow::new)?;
+        // glass lane: this window's GlassSurfaces get their plates.
+        super::glass::attach(&ui, hwnd);
         let wave = Rc::new(VecModel::from(vec![0.0f32; WAVE]));
         ui.set_levels(ModelRc::from(wave.clone()));
         Ok(Rc::new(VoicePillPage {
@@ -281,6 +283,8 @@ pub struct RegionPage {
 impl RegionPage {
     pub fn new(label: &str, spec: Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, RegionWindow::new)?;
+        // glass lane: this window's GlassSurfaces get their plates.
+        super::glass::attach(&ui, hwnd);
         let page = Rc::new_cyclic(|me| RegionPage {
             me: me.clone(),
             hwnd,
@@ -608,6 +612,8 @@ pub struct LensPage {
 impl LensPage {
     pub fn new(label: &str, spec: Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, LensWindow::new)?;
+        // glass lane: this window's GlassSurfaces get their plates.
+        super::glass::attach(&ui, hwnd);
         // B-034: Rust holds the first draw until the page says it can hear.
         say_ready(label, "lens:ready");
         Ok(Rc::new(LensPage { hwnd, ui }))
@@ -782,6 +788,8 @@ pub struct BuddyPage {
 impl BuddyPage {
     pub fn new(label: &str, spec: Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, BuddyWindow::new)?;
+        // glass lane: this window's GlassSurfaces get their plates.
+        super::glass::attach(&ui, hwnd);
         let page = Rc::new_cyclic(|me| BuddyPage {
             me: me.clone(),
             hwnd,

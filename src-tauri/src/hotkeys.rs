@@ -23,12 +23,12 @@ use crate::store::{self, ACTIONS};
 /// KEY-15.
 pub fn action_label(action: &str) -> Option<&'static str> {
     Some(match action {
-        "captureQuery" => "Ask or do",
+        "captureQuery" => "Open the bar",
         "captureRegion" => "Ask about an area",
         // region-text lane
         "copyRegionText" => "Copy text from screen",
-        "agentTask" => "Do a task",
-        "toggleVisibility" => "Hide or show the overlay",
+        "agentTask" => "Open the bar for a task",
+        "toggleVisibility" => "Hide or show Aevaleron",
         _ => return None,
     })
 }
@@ -616,10 +616,24 @@ fn on_shortcut(app: &AppHandle, id: u32, state: HotKeyState) {
     if action == ESCAPE {
         ESCAPE_FIRED.fetch_add(1, SeqCst);
     }
+    // Opening the bar is all window work, and every window call made from
+    // another thread is a round trip back to this one: the two shortcuts
+    // that open it run here, on the UI thread that heard the key.
+    if opens_bar(&action) && crate::shell::platform::is_ui_thread() {
+        crate::windows::on_hotkey(app, &action);
+        return;
+    }
     let app = app.clone();
     crate::shell::async_runtime::spawn(async move {
         crate::windows::on_hotkey(&app, &action);
     });
+}
+
+/// The shortcuts whose whole job is to show or hide the bar. The others
+/// (an area pick, Esc) may wait on a capture or a task, so they keep their
+/// own worker.
+fn opens_bar(action: &str) -> bool {
+    matches!(action, "captureQuery" | "agentTask")
 }
 
 /// Holding a chord makes Windows repeat it. Only the first press of a hold
@@ -867,12 +881,29 @@ mod tests {
     }
 
     #[test]
+    fn only_the_bar_shortcuts_run_on_the_ui_thread() {
+        assert!(opens_bar("captureQuery") && opens_bar("agentTask"));
+        for a in [
+            "captureRegion",
+            "copyRegionText",
+            "toggleVisibility",
+            ESCAPE,
+        ] {
+            assert!(!opens_bar(a), "{a}");
+        }
+    }
+
+    #[test]
     fn labels() {
-        assert_eq!(action_label("captureQuery"), Some("Ask or do"));
+        assert_eq!(action_label("captureQuery"), Some("Open the bar"));
         assert_eq!(
             action_label("toggleVisibility"),
-            Some("Hide or show the overlay")
+            Some("Hide or show Aevaleron")
         );
+        // No label uses a word the rest of the app never says.
+        for a in ACTIONS {
+            assert!(!action_label(a).unwrap_or("").contains("overlay"), "{a}");
+        }
         assert_eq!(action_label("nope"), None);
         for a in ACTIONS {
             assert!(action_label(a).is_some());

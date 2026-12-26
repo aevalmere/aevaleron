@@ -1,7 +1,7 @@
-//! Settings' Voice page (voice-settings.js), the coding agents
-//! (agents-settings.js) and the private apps list
+//! Settings' Voice page (voice-settings.js) and the private apps list
 //! (private-apps-settings.js). Each saves at once and answers with its
-//! whole state, so what is shown is what is stored.
+//! whole state, so what is shown is what is stored. The coding agents
+//! have their own file, agents.rs.
 
 use std::time::Duration;
 
@@ -11,38 +11,40 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use super::{flag, num, text, SettingsPage};
 use crate::shell::platform::KeyPress;
-use crate::ui::{SetAppRow, SetChoice, SetComboRow, SetComboView, SetToggle};
+use crate::ui::{SetAppRow, SetChoice, SetComboRow, SetComboView};
 
-/// The engines, in the page's order, with what each is.
+/// The engines, in the page's order: what each is for, in the words a
+/// person chooses by, then what it is. The model's own name (Whisper
+/// base, Parakeet small) comes second, in the note, for those who know it.
 const ENGINES: [(&str, &str, &str); 6] = [
     (
         "whisper-base",
-        "Whisper base",
-        "On this PC. The default: every language, with fuller punctuation.",
+        "Standard",
+        "On this PC. Every language, with fuller punctuation. The model is Whisper base.",
     ),
     (
         "parakeet-110m",
-        "Parakeet 110M",
-        "On this PC. Fastest. English, with plainer punctuation.",
+        "Fastest, English only",
+        "On this PC. Plainer punctuation. The model is Parakeet small.",
     ),
     (
         "whisper-tiny",
-        "Whisper tiny",
-        "On this PC. Small download, gets more words wrong.",
+        "Smallest download",
+        "On this PC. Gets more words wrong. The model is Whisper tiny.",
     ),
     (
         "whisper-small",
-        "Whisper small",
-        "On this PC. More accurate than base, slower on older PCs.",
+        "More accurate",
+        "On this PC. Slower on older PCs. The model is Whisper small.",
     ),
     (
         "parakeet-0.6b",
-        "Parakeet 0.6B",
-        "On this PC. Best text. Large download, slower without a strong processor.",
+        "Best text",
+        "On this PC. A large download, slower without a strong processor. The model is Parakeet large.",
     ),
     (
         "gemini",
-        "Gemini",
+        "Through Google",
         "Uses your Gemini key. The recording is sent to Google.",
     ),
 ];
@@ -55,9 +57,6 @@ const MODS: [(&str, &[u16]); 4] = [
     ("Shift", &[0x10, 0xA0, 0xA1]),
     ("Super", &[0x5B, 0x5C]),
 ];
-
-/// The cue the "Couldn't save" lines use on the agents page.
-const NOT_SAVED: &str = "Couldn't save that change.";
 
 fn label(acc: &str) -> String {
     acc.replace("Super", "Win")
@@ -124,8 +123,6 @@ pub(super) struct Voice {
     /// The last `voice:get`.
     snap: Option<Value>,
     downloading: bool,
-    /// The last `agents:get`.
-    watch: Option<Value>,
     /// The last `privacy:get`, and the changes sent and not yet answered:
     /// a reload that started before a change, or lands during one, is out
     /// of date and is dropped.
@@ -188,12 +185,12 @@ impl SettingsPage {
                             format!(" Downloads {} the first time.", mb(num(e, "bytes")))
                         };
                     } else if !flag(e, "available") {
-                        extra = " Add a Gemini key under Providers first.".into();
+                        extra = " Add a Gemini key under AI services first.".into();
                     }
                     // A Parakeet engine asked for a language it does not
                     // hear.
                     if flag(e, "standIn") {
-                        extra = format!(" For the language chosen, Whisper base is used.{extra}");
+                        extra = format!(" For the language chosen, Standard is used.{extra}");
                     }
                 }
                 SetChoice {
@@ -308,7 +305,7 @@ impl SettingsPage {
         };
         let model = text(&snap, "cleanupModel");
         s.set_cleanup_note(if model.is_empty() {
-            format!("{cost} Needs a free OpenRouter model, set up under Providers. Until then you get the words as heard.")
+            format!("{cost} Needs a free OpenRouter model, set up under AI services. Until then you get the words as heard.")
         } else {
             format!("{cost} Uses {model}, a free model, and never adds words. If it is slower than that, you get the words as heard.")
         }
@@ -668,226 +665,6 @@ impl SettingsPage {
             Some(_) => self.show_chord(),
             None => {}
         }
-    }
-
-    // ---------------------------------------------------------- agents
-
-    pub(super) fn watch_load(&self) {
-        self.call("agents:get", Value::Null, 0, |p, r| {
-            if let Some(v) = r.value() {
-                p.watch_take(v);
-            }
-        });
-    }
-
-    /// The whole page's state, from `agents:get`, `agents:set` or
-    /// `agents:state`. False when it is not one.
-    pub(super) fn watch_take(&self, r: &Value) -> bool {
-        if !r["prefs"].is_object() {
-            return false;
-        }
-        self.st.borrow_mut().voice.watch = Some(r.clone());
-        self.watch_render();
-        true
-    }
-
-    fn watch_status(&self, t: &str, error: bool) {
-        let s = self.s();
-        s.set_watch_status(t.into());
-        s.set_watch_status_error(error);
-    }
-
-    fn watch_render(&self) {
-        let Some(snap) = self.st.borrow().voice.watch.clone() else {
-            return;
-        };
-        let p = &snap["prefs"];
-        let s = self.s();
-        let enabled = flag(p, "enabled");
-        s.set_watch(enabled);
-        s.set_chats(flag(p, "chats"));
-        s.set_keep_awake(flag(p, "keepAwake"));
-        s.set_display_on(flag(p, "displayOn"));
-        s.set_lid_awake(flag(p, "lidAwake"));
-        s.set_has_lid(flag(&snap, "hasLid"));
-        s.set_notify_done(flag(p, "notifyDone"));
-        s.set_notify_bg_done(flag(p, "notifyBackgroundDone"));
-        s.set_notify_needs(flag(p, "notifyNeedsYou"));
-        s.set_notify_bg_needs(flag(p, "notifyBackgroundNeedsYou"));
-        s.set_sound(flag(p, "sound"));
-        s.set_expand_hover(flag(p, "expandOnHover"));
-        s.set_alt_tab(flag(p, "altTab"));
-        s.set_show_children(flag(p, "showChildren"));
-        s.set_card_time(p["cardTime"].as_i64().unwrap_or(1) as i32);
-
-        // One switch per agent found on this PC, with what it still needs
-        // from the person (restart open sessions, trust the hooks).
-        let found: Vec<Value> = snap["agents"]
-            .as_array()
-            .map(|a| a.iter().filter(|a| flag(a, "found")).cloned().collect())
-            .unwrap_or_default();
-        let rows: Vec<SetToggle> = found
-            .iter()
-            .map(|a| {
-                let err = text(a, "error");
-                let note = if !err.is_empty() {
-                    err.clone()
-                } else if flag(a, "on") && flag(a, "connected") {
-                    text(a, "note")
-                } else {
-                    String::new()
-                };
-                SetToggle {
-                    id: text(a, "id").into(),
-                    name: text(a, "name").into(),
-                    note: note.into(),
-                    on: flag(a, "on"),
-                    error: !err.is_empty(),
-                }
-            })
-            .collect();
-        s.set_watch_agents(ModelRc::new(VecModel::from(rows)));
-
-        let connected = found
-            .iter()
-            .filter(|a| flag(a, "on") && flag(a, "connected"))
-            .count();
-        let failed: Vec<String> = found
-            .iter()
-            .filter(|a| !text(a, "error").is_empty())
-            .map(|a| text(a, "name"))
-            .collect();
-        s.set_watch_summary(if !enabled {
-            "Off".into()
-        } else if found.is_empty() {
-            "On, none found yet".into()
-        } else {
-            format!("{connected} of {} connected", found.len()).into()
-        });
-        if enabled && found.is_empty() {
-            self.watch_status("No coding agent was found on this PC. One installed later is picked up within 10 minutes.", false);
-        } else if !failed.is_empty() {
-            self.watch_status(
-                &format!(
-                    "Could not connect {}. The reason is under its name.",
-                    failed.join(", ")
-                ),
-                true,
-            );
-        } else if enabled && flag(&snap, "aevalsistant") {
-            self.watch_status("Aevalsistant is installed too. If it is running, quit it from its tray icon: both show the same notification in the same place, one over the other.", false);
-        } else {
-            self.watch_status("", false);
-        }
-        // Why chat watching stopped by itself, under its switch.
-        s.set_chats_status(if enabled && flag(p, "chats") {
-            text(&snap, "chatProblem").into()
-        } else {
-            SharedString::new()
-        });
-
-        let lid = flag(p, "lidAwake") && flag(&snap, "hasLid");
-        let awake = if !flag(p, "keepAwake") {
-            "Off"
-        } else if lid {
-            "On, lid closed too"
-        } else if flag(p, "displayOn") {
-            "On, screen too"
-        } else {
-            "On"
-        };
-        s.set_awake_summary(if flag(&snap, "working") && flag(&snap, "awake") {
-            format!("{awake} · holding now").into()
-        } else {
-            awake.into()
-        });
-        s.set_awake_note(if lid {
-            "While agents work, closing the lid does nothing. If the lid is still shut a minute after the last one stops, the PC sleeps or hibernates, whichever your own lid setting says."
-        } else {
-            "Windows will not sleep until the last agent stops. The screen can still turn off unless you keep it on."
-        }
-        .into());
-
-        let cards = match (flag(p, "notifyDone"), flag(p, "notifyNeedsYou")) {
-            (true, true) => "Finished and needs you",
-            (true, false) => "Finished",
-            (false, true) => "Needs you",
-            (false, false) => "Off",
-        };
-        s.set_cards_summary(cards.into());
-        s.set_test_enabled(true);
-    }
-
-    /// Saves through `agents:set`, which answers with the whole page; the
-    /// change shows at once and goes back if it did not save. `done` is
-    /// said once it saved.
-    fn watch_set(&self, patch: Value, done: Option<&'static str>) {
-        let before = self.st.borrow().voice.watch.clone();
-        if let (Some(mut snap), Some(m)) = (before.clone(), patch.as_object()) {
-            for (k, v) in m {
-                snap["prefs"][k] = v.clone();
-            }
-            self.st.borrow_mut().voice.watch = Some(snap);
-            self.watch_render();
-        }
-        self.call("agents:set", patch, 15000, move |p, r| {
-            if r.value().is_some_and(|v| p.watch_take(v)) {
-                if let Some(t) = done {
-                    p.announce(t, "polite");
-                }
-                return;
-            }
-            p.st.borrow_mut().voice.watch = before;
-            p.watch_render();
-            p.watch_status(NOT_SAVED, true);
-            p.announce(NOT_SAVED, "assertive");
-        });
-    }
-
-    pub(super) fn watch_save(&self, patch: Value) {
-        self.watch_set(patch, None);
-    }
-
-    pub(super) fn watch_enable(&self, on: bool) {
-        self.watch_set(
-            json!({ "enabled": on }),
-            Some(if on {
-                "Watching your coding agents."
-            } else {
-                "Agent watching is off."
-            }),
-        );
-    }
-
-    pub(super) fn watch_agent(&self, id: &str, on: bool) {
-        let mut off: Vec<String> = self
-            .st
-            .borrow()
-            .voice
-            .watch
-            .as_ref()
-            .and_then(|w| w["prefs"]["agentsOff"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|a| *a != id)
-            .map(str::to_string)
-            .collect();
-        if !on {
-            off.push(id.to_string());
-        }
-        self.watch_save(json!({ "agentsOff": off }));
-    }
-
-    pub(super) fn watch_pref(&self, name: &str, on: bool) {
-        self.watch_save(one(name, on));
-    }
-
-    pub(super) fn watch_test(&self) {
-        self.s().set_test_enabled(false);
-        self.call("agents:test", Value::Null, 0, |p, _| {
-            p.s().set_test_enabled(true);
-        });
     }
 
     // ---------------------------------------------------- private apps

@@ -103,27 +103,21 @@ pub trait Transport: Send + Sync {
     async fn send(&self, req: HttpRequest, cancel: &CancellationToken) -> Result<Reply, ApiError>;
 }
 
-pub struct ReqwestTransport {
-    client: reqwest::Client,
-}
+/// Sends through the app's one HTTP client (`shell::http::client`): rustls
+/// with the Windows certificate store as well as its built-in roots, so a
+/// TLS-inspection proxy's root is trusted, and the system proxy from the
+/// registry (both by the crate's features, Decision D-19). A dead route
+/// fails in 10 s instead of the OS's minutes, and the keep-alive notices a
+/// connection that vanished mid-answer.
+///
+/// The client is taken when a request goes, not when this is made: building
+/// one reads the certificate store, and a launch that asks nothing should
+/// not pay for it at startup.
+pub struct ReqwestTransport;
 
 impl ReqwestTransport {
     pub fn new() -> Self {
-        let client = Self::builder().build().unwrap_or_default();
-        ReqwestTransport { client }
-    }
-
-    /// rustls with the Windows certificate store as well as its built-in
-    /// roots, so a TLS-inspection proxy's root is trusted, and the system
-    /// proxy from the registry (both by the crate's features, Decision
-    /// D-19). A dead route fails in 10 s instead of the OS's minutes, and
-    /// the keep-alive notices a connection that vanished mid-answer.
-    fn builder() -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
-            .use_rustls_tls()
-            .user_agent(concat!("Aevaleron/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(10))
-            .tcp_keepalive(Duration::from_secs(30))
+        ReqwestTransport
     }
 }
 
@@ -145,9 +139,10 @@ fn net_error(e: &reqwest::Error) -> ApiError {
 #[async_trait]
 impl Transport for ReqwestTransport {
     async fn send(&self, req: HttpRequest, cancel: &CancellationToken) -> Result<Reply, ApiError> {
+        let client = crate::shell::http::client();
         let mut rb = match req.method {
-            Method::Get => self.client.get(&req.url),
-            Method::Post => self.client.post(&req.url),
+            Method::Get => client.get(&req.url),
+            Method::Post => client.post(&req.url),
         };
         for (k, v) in &req.headers {
             rb = rb.header(k, v);
@@ -1112,10 +1107,12 @@ impl Llm {
                     m
                 })
                 .collect();
+            // Whose account pays: the sign-in of the program on this PC,
+            // or the API key saved in Settings.
             let whose = if provider.is_cli() {
-                "your plan"
+                "your sign-in"
             } else {
-                "your key"
+                "your API key"
             };
             let label = format!("{} ({whose})", provider.name());
             let group = json!({ "tier": "paid", "label": label, "models": models });
@@ -1389,12 +1386,21 @@ Aevaleron is skipping Google Gemini until you replace it.";
         const MANIFEST: &str = include_str!("../../Cargo.toml");
         assert!(MANIFEST.contains("\"rustls-tls-native-roots\""));
         assert!(MANIFEST.contains("\"system-proxy\""));
-        const SOURCE: &str = include_str!("client.rs");
+        // The transport sends through the shared client, so that file is
+        // read as well as this one.
         let off = concat!(".no", "_proxy(");
-        assert!(!SOURCE.contains(off));
         let certs_off = concat!("root_certs", "(false)");
-        assert!(!SOURCE.contains(certs_off));
-        assert!(ReqwestTransport::builder().build().is_ok());
+        for source in [include_str!("client.rs"), include_str!("../shell/http.rs")] {
+            assert!(!source.contains(off));
+            assert!(!source.contains(certs_off));
+        }
+        const SHARED: &str = include_str!("../shell/http.rs");
+        assert!(SHARED.contains(".use_rustls_tls()"));
+        assert!(SHARED.contains(".connect_timeout(CONNECT)"));
+        assert!(SHARED.contains(".tcp_keepalive("));
+        // Making the transport builds nothing; the client comes with the
+        // first request.
+        let _ = ReqwestTransport::new();
     }
 
     #[test]

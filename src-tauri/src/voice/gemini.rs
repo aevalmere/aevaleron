@@ -69,12 +69,9 @@ pub async fn transcribe(samples: &[f32], language: &str, clean: bool) -> Result<
     });
     let url =
         format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| FAILED.to_string())?;
-    let resp = client
+    // The app's shared client: its connection to Google is kept between
+    // utterances, so the second one skips the TLS handshake.
+    let resp = crate::shell::http::client()
         .post(url)
         .header("x-goog-api-key", key)
         .json(&body)

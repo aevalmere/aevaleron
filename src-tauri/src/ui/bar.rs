@@ -15,13 +15,22 @@
 //!   Ctrl+R, Ctrl+,, Ctrl+H, Ctrl+M), F6 to the answer, Ctrl+Tab through
 //!   the targets.
 //! - Keys typed while the orb shows are held for 600 ms and typed into the
-//!   field when the bar opens; `bar:ready` goes once the field has focus.
+//!   field when the bar opens, as the characters Windows composed (a shifted
+//!   symbol stays what was typed); `bar:ready` goes once the field has
+//!   focus, which the window's own focus event says (`bar:focused`).
+//! - The window is a fixed stage (`windows::layout::bar_stage`): the tray's
+//!   rows show in room that is already there, and `overlay:resize` only
+//!   says how much of it the bar covers.
+//! - Tab walks a ring through the token, the field, the notice's button and
+//!   the tray's chips; the field keeps the caret, Enter or Space presses
+//!   the ringed one, Esc or typing goes back to the field.
 //! - The mic: click, or hold and let go; Esc stops without keeping it.
 //! - The tour: `buddy:watch` and `buddy:resolve` for `#pill`, `#panel`,
 //!   `#bar`, `#intent` and `#query-input`.
 //!
 //! Probe keys (`Page::probe`): `text` (the token's word, the field, the
-//! notice and the status, one per line), `input` (the field), `focused-input`
+//! notice and the status, one per line), `hint` (the quiet line), `ring`
+//! (where Tab is), `input` (the field), `focused-input`
 //! (bool), `visible` (bool), `mode`, `intent` ("ask" or "do"), `locked`
 //! (bool), `notice`, `status`, `menu` (`{open, inside}`), `examples` (the
 //! chips shown), `mic`, `target`, `model`, `field-at` (`[x, y]`: the
@@ -38,9 +47,33 @@ use super::intent::{self, Intent, Score};
 use super::{bridge, BarWindow, ModelRow};
 use crate::shell::platform::{self, KeyPress};
 
-const PLACEHOLDER: &str = "Ask or do";
+const PLACEHOLDER: &str = "Ask about your screen, or say what to do";
+/// The one line a bar with no AI service shows: what is missing, and that
+/// getting it is free and quick. Examples and the Enter hint stay away
+/// until there is something that can answer.
+const NEEDS_SERVICE: &str =
+    "Aevaleron needs an AI service to answer. OpenRouter is free and takes a minute.";
 const EARLY_MS: u128 = 600;
 const HOLD_MS: u128 = 350;
+/// A guess that changes sides waits this long before the token follows, so
+/// a word half typed does not make it flicker.
+const FLIP_HOLD_MS: u64 = 150;
+/// A task that has not answered by now gives the words back.
+const START_WAIT_MS: u64 = 20_000;
+
+/// Where Tab is (bar.slint `ring`).
+const RING_FIELD: i32 = 0;
+const RING_TOKEN: i32 = 1;
+const RING_TARGET: i32 = 2;
+const RING_MODEL: i32 = 3;
+const RING_EXAMPLE: i32 = 10;
+const RING_REGION: i32 = 30;
+const RING_NOTICE: i32 = 40;
+/// The capsule's own buttons, after the field.
+const RING_MIC: i32 = 50;
+const RING_AREA: i32 = 51;
+const RING_SETTINGS: i32 = 52;
+const RING_MINIMIZE: i32 = 53;
 
 const VK_BACK: u16 = 0x08;
 const VK_TAB: u16 = 0x09;
@@ -81,9 +114,27 @@ struct St {
     announced: String,
     target_label: String,
     cycling: bool,
+    /// Enter could not go for want of a connection: the next Tab goes
+    /// straight to the notice's button.
     tab_to_notice: bool,
-    /// Tab moved to the notice's button: Enter or Space presses it.
-    notice_focused: bool,
+    /// The words given back when `agent:start` did not answer in time, in
+    /// case its answer still comes.
+    late: Option<String>,
+    /// Where Tab is: one of the RING_ values.
+    ring: i32,
+    /// The field as it was after the last change, to tell a typed prefix
+    /// from a pasted one.
+    prev_text: String,
+    /// A task sent and not yet answered: its words and lock, to give back
+    /// if it does not start.
+    pending: Option<(String, Option<Intent>)>,
+    /// The pending task's window has opened (`agent:begin`): the token
+    /// stops saying Starting, and the words wait for `agent:start`'s
+    /// answer, which can still be "busy".
+    begun: bool,
+    /// What the token shows now; the guess may be a moment ahead of it.
+    shown: Intent,
+    examples_shown: Vec<String>,
     notice_section: String,
     notice_was: String,
     pin: Option<Pin>,
@@ -106,6 +157,7 @@ struct St {
     ready_pending: bool,
     ready_at: Instant,
     early: Vec<(char, Instant)>,
+    hint_was: String,
     watch: Option<String>,
     waiting_was: String,
     mic: String,
@@ -127,7 +179,13 @@ impl Default for St {
             target_label: String::new(),
             cycling: false,
             tab_to_notice: false,
-            notice_focused: false,
+            late: None,
+            ring: RING_FIELD,
+            prev_text: String::new(),
+            pending: None,
+            begun: false,
+            shown: Intent::Ask,
+            examples_shown: Vec::new(),
             notice_section: String::new(),
             notice_was: String::new(),
             pin: None,
@@ -148,6 +206,7 @@ impl Default for St {
             ready_pending: false,
             ready_at: Instant::now(),
             early: Vec::new(),
+            hint_was: String::new(),
             watch: None,
             waiting_was: String::new(),
             mic: "idle".into(),
@@ -165,6 +224,10 @@ pub struct Bar {
     me: Weak<Bar>,
     st: RefCell<St>,
     closed: Cell<bool>,
+    /// The models behind the tray's lists, kept so a change touches the
+    /// rows that changed and nothing else.
+    model_view: Rc<VecModel<ModelRow>>,
+    example_view: Rc<VecModel<SharedString>>,
     announce_timer: Timer,
     soon_timer: Timer,
     note_timer: Timer,
@@ -172,7 +235,9 @@ pub struct Bar {
     tip_timer: Timer,
     resize_timer: Timer,
     fold_timer: Timer,
-    ready_timer: Timer,
+    focus_timer: Timer,
+    flip_timer: Timer,
+    start_timer: Timer,
     snap_timer: Timer,
     mic_note_timer: Timer,
 }
@@ -258,14 +323,11 @@ fn notice_for(st: &Value, now: Intent) -> Option<(String, String, String, bool)>
         return Some((private, "Private apps".into(), "sec-private".into(), false));
     }
     if !truthy(&st["hasKey"]) {
-        let text = if now == Intent::Do {
-            "Tasks need an AI provider."
-        } else {
-            "Answers need an AI provider."
-        };
+        // One line whatever the guess is, so it does not change under the
+        // typing.
         return Some((
-            text.into(),
-            "Connect a provider".into(),
+            NEEDS_SERVICE.into(),
+            "Connect".into(),
             "pg-providers".into(),
             false,
         ));
@@ -325,7 +387,136 @@ fn mic_label(state: &str) -> &'static str {
         "listening" => "Stop listening and use what I said",
         "working" => "Writing down what you said",
         "preparing" => "Getting voice input ready",
-        _ => "Speak instead of typing",
+        _ => "Speak instead of typing (Ctrl+Shift+M)",
+    }
+}
+
+/// The quiet line under the bar: what Enter does now and how to get the
+/// other thing. Nothing while a task waits (the placeholder says it) and
+/// nothing for a plain question, which needs no telling.
+fn hint_for(empty: bool, now: Intent, locked: bool, unsure: bool, waiting: &str) -> &'static str {
+    if !waiting.is_empty() {
+        return "";
+    }
+    if empty && !locked {
+        return "Enter reads your screen, then answers or does it, whichever fits. Alt+Enter forces the other one. @ picks a model for this question.";
+    }
+    match (now, locked) {
+        (Intent::Ask, true) => {
+            "Enter answers. Backspace before the first letter lets Aevaleron choose again."
+        }
+        (Intent::Do, true) => {
+            "Enter does it as a task. Backspace before the first letter lets Aevaleron choose again."
+        }
+        (Intent::Do, false) => "Enter does it as a task. Alt+Enter answers instead.",
+        (Intent::Ask, false) if unsure => "Enter answers. Alt+Enter does it as a task instead.",
+        (Intent::Ask, false) => "",
+    }
+}
+
+/// What `task_answered` gets when `agent:start` said nothing in time.
+const NO_ANSWER: &str = "no answer";
+
+/// The token says Starting from Enter until the task's window opens.
+fn starting(pending: bool, begun: bool) -> bool {
+    pending && !begun
+}
+
+/// What became of a start: the status `agent:start` answered with, or
+/// "failed". Silence after the task's window opened is a start, not a
+/// failure: the window is there with the task in it.
+fn start_status(r: &Result<Value, String>, begun: bool) -> String {
+    match r {
+        Ok(v) => v["status"].as_str().unwrap_or("").to_string(),
+        Err(e) if e == NO_ANSWER && begun => "started".to_string(),
+        Err(_) => "failed".to_string(),
+    }
+}
+
+/// Whether a late "started" should take the given-back words away again:
+/// only when the task did start and the field still holds exactly them.
+fn late_clears(started: bool, given_back: &str, field: &str) -> bool {
+    started && field == given_back
+}
+
+/// What `agent:begin {task}` finds in the bar. The task's own window has
+/// opened, so whatever the bar still says about starting it is settled.
+#[derive(Debug, PartialEq, Eq)]
+enum Began {
+    /// The bar sent it and is still waiting for the answer: it started.
+    Waited,
+    /// The wait had run out and the words were given back: they go, if the
+    /// field still holds exactly them.
+    GaveBack,
+    /// It began some other way (a shortcut, an answer's button) and the
+    /// field holds the same words: they would only be sent twice.
+    SameWords,
+    /// Nothing in the bar is about this task.
+    Elsewhere,
+}
+
+fn began(task: &str, pending: Option<&str>, late: Option<&str>, field: &str) -> Began {
+    let task = task.trim();
+    if task.is_empty() {
+        return Began::Elsewhere;
+    }
+    if pending.is_some_and(|p| p.trim() == task) {
+        Began::Waited
+    } else if late.is_some_and(|l| l.trim() == task && l == field) {
+        Began::GaveBack
+    } else if field.trim() == task {
+        Began::SameWords
+    } else {
+        Began::Elsewhere
+    }
+}
+
+/// Whether the change from `prev` to `text` was one prefix character, a
+/// question mark or a greater-than sign, typed at the very start. A pasted
+/// line that happens to begin with one is text, not a choice.
+fn typed_prefix(prev: &str, text: &str) -> bool {
+    matches!(text.chars().next(), Some('?' | '>')) && text.get(1..) == Some(prev)
+}
+
+/// A character Windows composed for a key typed early: printable, so not a
+/// control code and not one of Slint's own codes for keys with no character
+/// (arrows, F keys), which live in the private use area.
+fn early_char(c: char) -> bool {
+    !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&c)
+}
+
+/// The next stop from `at` among `stops`, `dir` steps round.
+fn next_stop(stops: &[i32], at: i32, dir: i32) -> i32 {
+    if stops.is_empty() {
+        return RING_FIELD;
+    }
+    let n = stops.len() as i32;
+    let i = stops.iter().position(|&s| s == at).map_or(0, |i| i as i32);
+    stops[((i + dir).rem_euclid(n)) as usize]
+}
+
+/// Takes the keyboard for `hwnd` when Windows kept the foreground from it:
+/// joined to the foreground window's input queue for the call, the request
+/// is one Windows honours.
+fn force_focus(hwnd: isize) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    // SAFETY: plain calls on window handles; a stale one makes them fail,
+    // nothing more. The attach is undone before returning.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let theirs = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+        let ours = GetCurrentThreadId();
+        let join = theirs != 0 && theirs != ours;
+        if join {
+            AttachThreadInput(ours, theirs, 1);
+        }
+        platform::focus_window(hwnd);
+        if join {
+            AttachThreadInput(ours, theirs, 0);
+        }
     }
 }
 
@@ -353,6 +544,8 @@ fn joined(field: &str, words: &str) -> String {
 impl Bar {
     pub fn new(label: &str, spec: platform::Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, BarWindow::new)?;
+        // glass lane: this window's GlassSurfaces get their plates.
+        super::glass::attach(&ui, hwnd);
         let page = Rc::new_cyclic(|me| Bar {
             hwnd,
             label: label.to_string(),
@@ -360,6 +553,8 @@ impl Bar {
             me: me.clone(),
             st: RefCell::new(St::default()),
             closed: Cell::new(false),
+            model_view: Rc::new(VecModel::default()),
+            example_view: Rc::new(VecModel::default()),
             announce_timer: Timer::default(),
             soon_timer: Timer::default(),
             note_timer: Timer::default(),
@@ -367,16 +562,24 @@ impl Bar {
             tip_timer: Timer::default(),
             resize_timer: Timer::default(),
             fold_timer: Timer::default(),
-            ready_timer: Timer::default(),
+            focus_timer: Timer::default(),
+            flip_timer: Timer::default(),
+            start_timer: Timer::default(),
             snap_timer: Timer::default(),
             mic_note_timer: Timer::default(),
         });
+        page.ui
+            .set_model_rows(ModelRc::from(page.model_view.clone()));
+        page.ui
+            .set_examples(ModelRc::from(page.example_view.clone()));
         page.wire();
         let me = page.me.clone();
         super::set_keys(hwnd, label, move |k| {
             me.upgrade().is_some_and(|p| p.on_key(k))
         });
         page.render_token();
+        // Keys that land before the first open are kept (early-key).
+        page.ui.invoke_focus_early();
         Ok(page)
     }
 
@@ -474,20 +677,28 @@ impl Bar {
             p.clicked("#settings-btn");
             p.invoke("overlay:open-settings", Value::Null);
         }));
-        ui.on_close_clicked(self.with(|p| {
+        // The bar's own minimise button: the bar and its answers go, as
+        // Ctrl+M does. Esc is a different thing (it leaves the answers).
+        ui.on_minimize_clicked(self.with(|p| {
             p.clicked("#close-btn");
             p.invoke("overlay:minimize", Value::Null);
         }));
+        let me = self.me.clone();
+        ui.on_early_key(move |text| {
+            if let Some(p) = me.upgrade() {
+                let now = Instant::now();
+                let mut st = p.st.borrow_mut();
+                st.early
+                    .extend(text.chars().filter(|c| early_char(*c)).map(|c| (c, now)));
+            }
+        });
         let me = self.me.clone();
         ui.on_example_clicked(move |i| {
             if let Some(p) = me.upgrade() {
                 p.clicked("#examples");
                 let ex = p.st.borrow().examples.get(i as usize).cloned();
                 if let Some(ex) = ex {
-                    p.set_field(&ex);
-                    p.set_lock(None, false);
-                    p.ui.invoke_focus_input();
-                    p.on_input();
+                    p.use_example(&ex);
                 }
             }
         });
@@ -506,7 +717,6 @@ impl Bar {
         ui.on_field_context(self.with(|p| {
             p.send("ui:context-menu", json!({ "kind": "edit" }));
         }));
-        ui.on_clicked_elsewhere(self.with(|p| p.clicked("")));
     }
 
     // ------------------------------------------------------------ calls
@@ -563,9 +773,23 @@ impl Bar {
         self.ui.get_text().to_string()
     }
 
-    fn set_field(&self, text: &str) {
+    /// Every write to the field goes through here, so the next edit is
+    /// compared with what was really there.
+    fn put_text(&self, text: &str) {
         self.ui.set_text(text.into());
+        self.st.borrow_mut().prev_text = text.to_string();
+    }
+
+    fn set_field(&self, text: &str) {
+        self.put_text(text);
         self.ui.invoke_set_caret(text.len() as i32);
+    }
+
+    fn use_example(&self, ex: &str) {
+        self.set_field(ex);
+        self.set_lock(None, false);
+        self.ui.invoke_focus_input();
+        self.changed(false);
     }
 
     fn mode(&self) -> String {
@@ -629,13 +853,22 @@ impl Bar {
         }
     }
 
+    /// The person edited the field.
     fn on_input(&self) {
+        let text = self.text();
+        let prev = std::mem::replace(&mut self.st.borrow_mut().prev_text, text.clone());
+        self.changed(typed_prefix(&prev, &text));
+    }
+
+    /// The field's text changed. `prefix`: a leading ? or > is a choice
+    /// (typed there, or part of a line that was sent with one), not text.
+    fn changed(&self, prefix: bool) {
         {
             let mut st = self.st.borrow_mut();
             st.hint.clear();
             st.tab_to_notice = false;
-            st.notice_focused = false;
         }
+        self.set_ring(RING_FIELD, false);
         let text = self.text();
         {
             let mut st = self.st.borrow_mut();
@@ -644,7 +877,9 @@ impl Bar {
                 st.recall = -1;
             }
         }
-        self.take_prefix();
+        if prefix {
+            self.take_prefix();
+        }
         self.classify_now();
         self.render_examples();
         self.sync_model_menu();
@@ -667,7 +902,7 @@ impl Bar {
             return;
         };
         let rest = strip_prefix(&v);
-        self.ui.set_text(rest.as_str().into());
+        self.put_text(&rest);
         self.ui.invoke_set_caret(0);
         self.set_lock(Some(lock), true);
     }
@@ -685,7 +920,7 @@ impl Bar {
     }
 
     fn clear_field(&self) {
-        self.ui.set_text(SharedString::new());
+        self.put_text("");
         self.st.borrow_mut().pin = None;
         self.set_lock(None, false);
         self.render_examples();
@@ -693,30 +928,52 @@ impl Bar {
 
     // ------------------------------------------------------------ render
 
-    fn render_token(&self) {
+    /// What the token should say now: (intent, word, locked, unsure, wide,
+    /// pending).
+    fn token_now(&self) -> (Intent, &'static str, bool, bool, bool, bool) {
+        if starting(self.st.borrow().pending.is_some(), self.st.borrow().begun) {
+            return (Intent::Do, "Starting", true, false, true, true);
+        }
         let waiting = self.reply_state();
-        let now = if waiting.is_empty() {
-            self.bar_intent()
-        } else {
-            Intent::Do
-        };
-        let name = if waiting.is_empty() {
-            now.name()
-        } else {
-            wait_name(waiting)
-        };
-        let (locked, unsure) = {
-            let st = self.st.borrow();
-            let locked = st.lock.is_some() || !waiting.is_empty();
-            let unsure = !locked && st.guess.offer_do && !self.text().trim().is_empty();
-            (locked, unsure)
-        };
+        if !waiting.is_empty() {
+            return (Intent::Do, wait_name(waiting), true, false, true, false);
+        }
+        let now = self.bar_intent();
+        let st = self.st.borrow();
+        let locked = st.lock.is_some();
+        let unsure = !locked && st.guess.offer_do && !self.text().trim().is_empty();
+        (now, now.name(), locked, unsure, false, false)
+    }
+
+    fn paint_token(&self) {
+        let (now, name, locked, unsure, wide, pending) = self.token_now();
+        self.st.borrow_mut().shown = now;
         let ui = &self.ui;
         ui.set_intent(now.key().into());
         ui.set_token_name(name.into());
-        ui.set_token_rest(!(locked || now != Intent::Ask));
+        ui.set_token_wide(wide);
         ui.set_token_locked(locked);
         ui.set_token_unsure(unsure);
+        ui.set_token_pending(pending);
+        self.render_hint();
+    }
+
+    fn render_token(&self) {
+        let (now, _, locked, _, wide, _) = self.token_now();
+        // A guess changing sides waits a moment, so a word half typed does
+        // not flip the token and back. A choice shows at once.
+        let flips = now != self.st.borrow().shown && !locked && !wide;
+        if flips {
+            self.flip_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(FLIP_HOLD_MS),
+                self.with(|p| p.paint_token()),
+            );
+            self.render_hint();
+        } else {
+            self.flip_timer.stop();
+            self.paint_token();
+        }
         // Said once the typing settles, and only when it changed.
         self.announce_timer.start(
             TimerMode::SingleShot,
@@ -742,7 +999,33 @@ impl Bar {
         self.render_target();
         self.render_pin();
         self.send_dirty();
-        self.request_resize();
+    }
+
+    /// The quiet line: what Enter does. It follows the token, so the two
+    /// never disagree.
+    fn render_hint(&self) {
+        let (now, _, _, unsure, _, pending) = self.token_now();
+        // Nothing can answer yet, or a status line is saying what happened:
+        // a second line about Enter would argue with it.
+        let quiet = {
+            let st = self.st.borrow();
+            !truthy(&st.state["hasKey"]) || !st.hint.is_empty() || !st.note.is_empty()
+        };
+        let text = if pending || quiet {
+            ""
+        } else {
+            let shown = self.st.borrow().shown;
+            let locked = self.st.borrow().lock.is_some();
+            let waiting = self.reply_state();
+            // While a flip is held the token still shows the old side.
+            let side = if locked { now } else { shown };
+            hint_for(self.text().is_empty(), side, locked, unsure, waiting)
+        };
+        if self.st.borrow().hint_was != text {
+            self.st.borrow_mut().hint_was = text.to_string();
+            self.ui.set_hint_text(text.into());
+            self.request_resize();
+        }
     }
 
     fn render_status(&self) {
@@ -759,8 +1042,11 @@ impl Bar {
             self.announce_soon(&text);
         }
         self.st.borrow_mut().status_was = text.clone();
-        self.ui.set_status_text(text.into());
-        self.request_resize();
+        if changed {
+            self.ui.set_status_text(text.into());
+            self.render_hint();
+            self.request_resize();
+        }
     }
 
     fn render_notice(&self) {
@@ -768,11 +1054,12 @@ impl Bar {
         let (text, button, section, urgent) = found.unwrap_or_default();
         let was = std::mem::replace(&mut self.st.borrow_mut().notice_was, text.clone());
         self.st.borrow_mut().notice_section = section;
-        if text.is_empty() {
-            self.st.borrow_mut().notice_focused = false;
+        if text != was {
+            self.ui.set_notice_text(text.as_str().into());
+            self.request_resize();
         }
-        self.ui.set_notice_text(text.as_str().into());
         self.ui.set_notice_button(button.into());
+        self.fix_ring();
         if !text.is_empty() && text != was {
             self.announce(&text, urgent);
         }
@@ -796,15 +1083,16 @@ impl Bar {
             String::new()
         };
         if show {
-            self.ui
-                .set_target_text(format!("Continues: {}", short_title(&title)).into());
+            self.ui.set_target_text(
+                format!("Adds to your conversation: {}", short_title(&title)).into(),
+            );
             let cycled = {
                 let st = self.st.borrow();
                 st.cycling && label != st.target_label
             };
             if cycled {
                 self.st.borrow_mut().cycling = false;
-                self.announce(&format!("Continues \"{title}\""), false);
+                self.announce(&format!("Adds to your conversation \"{title}\""), false);
             }
         } else {
             self.ui.set_target_text(SharedString::new());
@@ -816,21 +1104,27 @@ impl Bar {
     fn render_pin(&self) {
         let name = self.st.borrow().pin.as_ref().map(|p| p.name.clone());
         self.ui.set_model_name(name.unwrap_or_default().into());
+        self.fix_ring();
     }
 
     fn render_examples(&self) {
-        let show = !self.sent_before() && self.text().is_empty();
-        let list: Vec<SharedString> = if show {
-            self.st
-                .borrow()
-                .examples
-                .iter()
-                .map(SharedString::from)
-                .collect()
+        // With no AI service an example would be an invitation nothing can
+        // keep, so they wait for one.
+        let has_key = truthy(&self.st.borrow().state["hasKey"]);
+        let show = has_key && !self.sent_before() && self.text().is_empty();
+        let list: Vec<String> = if show {
+            self.st.borrow().examples.clone()
         } else {
             Vec::new()
         };
-        self.ui.set_examples(ModelRc::new(VecModel::from(list)));
+        // The chips are rebuilt only when they are different ones.
+        if self.st.borrow().examples_shown == list {
+            return;
+        }
+        self.example_view
+            .set_vec(list.iter().map(SharedString::from).collect::<Vec<_>>());
+        self.st.borrow_mut().examples_shown = list;
+        self.fix_ring();
         self.request_resize();
     }
 
@@ -846,12 +1140,16 @@ impl Bar {
         };
         self.ui.set_region_active(!text.is_empty());
         self.ui.set_region_text(text.into());
+        self.fix_ring();
     }
 
     fn render_placeholder(&self) {
         let w = agent_waiting(&self.st.borrow().state);
         let note = self.st.borrow().mic_note.clone();
-        let text = if !note.is_empty() && self.text().is_empty() {
+        let text = if self.st.borrow().pending.is_some() {
+            // The token says Starting; the field does not say it twice.
+            String::new()
+        } else if !note.is_empty() && self.text().is_empty() {
             note
         } else {
             waiting_placeholder(w).unwrap_or(PLACEHOLDER).to_string()
@@ -859,7 +1157,9 @@ impl Bar {
         self.ui.set_placeholder(text.into());
     }
 
-    /// The open bar's height to Rust, once per change (overlay:resize).
+    /// How much of its stage the open bar covers, to Rust, once per change
+    /// (overlay:resize). The window does not move for it: an answer window
+    /// opening next to the bar is what wants to know.
     fn request_resize(&self) {
         if self.mode() != "panel" {
             return;
@@ -958,10 +1258,18 @@ impl Bar {
             String::new()
         };
         ui.set_pill_label(label.into());
+        if let Some(m) = st["stageMargin"].as_f64() {
+            ui.set_stage_margin(m as f32);
+        }
+        ui.set_flip(truthy(&st["barFlip"]));
         self.render_region();
         self.sync_from_state();
         ui.set_mode(mode.as_str().into());
         ui.set_button(button);
+        if mode == "pill" && prev_mode != "pill" {
+            // Keys that land before the next open are kept (early-key).
+            ui.invoke_focus_early();
+        }
         let closing = mode == "pill" && (prev_mode != "pill" || (prev_button && !button));
         if closing {
             self.say_folded();
@@ -972,6 +1280,9 @@ impl Bar {
         }
         if mode == "panel" {
             self.render_notice();
+            // A service connected or lost changes what the tray may offer.
+            self.render_hint();
+            self.render_examples();
             if prev_mode != "panel" {
                 {
                     let mut s = self.st.borrow_mut();
@@ -1009,26 +1320,36 @@ impl Bar {
     }
 
     /// bar:ready once the field has focus after an open (U25): at once
-    /// when the window has it, else as soon as it comes.
+    /// when the window has it, else when its focus event comes
+    /// (`bar:focused`). Nothing polls. If Windows kept the foreground from
+    /// the bar, it is asked for once more, the way Windows honours.
     fn wait_ready(&self) {
         if self.focused() {
             self.send_ready("state");
             return;
         }
-        self.ready_timer.start(
-            TimerMode::Repeated,
-            Duration::from_millis(4),
+        self.focus_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(120),
             self.with(|p| {
-                let pending = p.st.borrow().ready_pending;
-                let stale = p.st.borrow().ready_at.elapsed() > Duration::from_secs(5);
-                if !pending || stale || p.mode() != "panel" {
-                    p.ready_timer.stop();
-                } else if p.focused() {
-                    p.ready_timer.stop();
-                    p.send_ready("focus");
+                if p.st.borrow().ready_pending && p.mode() == "panel" && !p.focused() {
+                    force_focus(p.hwnd);
+                    p.ui.invoke_focus_input();
                 }
             }),
         );
+    }
+
+    /// The window got the keyboard.
+    fn on_focused(&self) {
+        if self.mode() != "panel" || !self.st.borrow().ready_pending {
+            return;
+        }
+        self.ui.invoke_focus_input();
+        if self.focused() {
+            self.focus_timer.stop();
+            self.send_ready("focus");
+        }
     }
 
     fn send_ready(&self, via: &str) {
@@ -1053,7 +1374,7 @@ impl Bar {
             .collect();
         if !text.is_empty() {
             self.set_field(&text);
-            self.on_input();
+            self.changed(true);
         }
     }
 
@@ -1065,8 +1386,9 @@ impl Bar {
             st.models = None;
             st.menu_open = false;
             st.model_open = false;
-            st.notice_focused = false;
+            st.tab_to_notice = false;
         }
+        self.set_ring(RING_FIELD, false);
         self.ui.set_menu_open(false);
         self.ui.set_model_open(false);
         self.call("bar:history", Value::Null, |p, r| {
@@ -1140,7 +1462,6 @@ impl Bar {
             self.with(|p| {
                 if !p.st.borrow().menu_open && !p.ui.get_tip_shown() {
                     p.ui.set_tip_shown(true);
-                    p.request_resize();
                 }
             }),
         );
@@ -1150,7 +1471,6 @@ impl Bar {
         self.tip_timer.stop();
         if self.ui.get_tip_shown() {
             self.ui.set_tip_shown(false);
-            self.request_resize();
         }
     }
 
@@ -1244,48 +1564,43 @@ impl Bar {
         } else {
             String::new()
         };
+        if let Some(r) = view.get_mut(first.max(0) as usize).filter(|_| first >= 0) {
+            r.marked = true;
+        }
         {
             let mut st = self.st.borrow_mut();
             st.model_rows = rows;
             st.model_open = true;
+            st.model_mark = first;
         }
         self.ui.set_model_empty(empty.into());
-        self.ui.set_model_rows(ModelRc::new(VecModel::from(view)));
+        // The same rows as before (a key that did not change the filter's
+        // result) are left alone.
+        let same = slint::Model::row_count(&*self.model_view) == view.len()
+            && slint::Model::iter(&*self.model_view).eq(view.iter().cloned());
+        if !same {
+            self.model_view.set_vec(view);
+        }
         self.ui.set_model_open(true);
-        self.mark_model(first);
         self.request_resize();
     }
 
+    /// Moves the mark: the row that had it and the row that gets it are the
+    /// only two touched.
     fn mark_model(&self, at: i32) {
-        self.st.borrow_mut().model_mark = at;
-        let rows = self.st.borrow().model_rows.clone();
-        let view: Vec<ModelRow> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| ModelRow {
-                header: r.is_none(),
-                text: match r {
-                    Some(p) => p.name.as_str().into(),
-                    None => SharedString::new(),
-                },
-                marked: i as i32 == at,
-            })
-            .collect();
-        // Headings keep their provider names: copy them from the old view.
-        let old = self.ui.get_model_rows();
-        let view: Vec<ModelRow> = view
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut r)| {
-                if r.header {
-                    if let Some(o) = slint::Model::row_data(&old, i) {
-                        r.text = o.text;
-                    }
+        let was = std::mem::replace(&mut self.st.borrow_mut().model_mark, at);
+        for (i, on) in [(was, false), (at, true)] {
+            if i < 0 {
+                continue;
+            }
+            let i = i as usize;
+            if let Some(mut row) = slint::Model::row_data(&*self.model_view, i) {
+                if row.marked != on {
+                    row.marked = on;
+                    slint::Model::set_row_data(&*self.model_view, i, row);
                 }
-                r
-            })
-            .collect();
-        self.ui.set_model_rows(ModelRc::new(VecModel::from(view)));
+            }
+        }
     }
 
     /// The next pickable row from the marked one, `dir` steps round.
@@ -1320,7 +1635,7 @@ impl Bar {
     fn pick_model(&self, row: Pin) {
         let name = row.name.clone();
         self.st.borrow_mut().pin = Some(row);
-        self.ui.set_text(SharedString::new());
+        self.put_text("");
         self.close_model_menu();
         self.classify_now();
         self.render_examples();
@@ -1427,6 +1742,11 @@ impl Bar {
     fn send_as(&self, what: Intent, offer_do: bool) {
         let text = self.text();
         let body = text.trim().to_string();
+        // A task is already on its way: this Enter changes nothing, so it
+        // leaves the status line and the sent mark alone too.
+        if what == Intent::Do && !body.is_empty() && self.st.borrow().pending.is_some() {
+            return;
+        }
         self.st.borrow_mut().hint.clear();
         if !body.is_empty() {
             self.mark_sent();
@@ -1443,28 +1763,22 @@ impl Bar {
             }
             self.push_history(&format!(">{body}"));
             let payload = self.pin_payload(json!({ "task": body }));
-            self.call("agent:start", payload, |p, r| {
-                let Ok(r) = r else {
-                    p.set_hint("Couldn't start the task. Press Enter to try again.");
-                    return;
-                };
-                match r["status"].as_str().unwrap_or("") {
-                    // Waiting on consent keeps the words: declining must not
-                    // cost them.
-                    "started" | "offline" => p.clear_field(),
-                    "busy" => {
-                        p.st.borrow_mut().hint = "A task is already running. Esc stops it.".into()
-                    }
-                    "unsupported" => p.st.borrow_mut().hint = "Doing tasks needs Windows.".into(),
-                    "needs-key" => p.st.borrow_mut().hint.clear(),
-                    _ => {}
-                }
-                p.render_status();
-                p.render_notice();
-                if r["status"] == "needs-key" {
-                    p.needs_key(Intent::Do);
-                }
-            });
+            // The words leave at once and the token says Starting, so the
+            // Enter is seen to have landed. They come back if it does not
+            // start.
+            self.st.borrow_mut().pending = Some((text.clone(), lock));
+            self.st.borrow_mut().begun = false;
+            self.st.borrow_mut().late = None;
+            self.put_text("");
+            self.render_placeholder();
+            self.render_token();
+            self.render_examples();
+            self.start_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(START_WAIT_MS),
+                self.with(|p| p.task_answered(Err(NO_ANSWER.into()))),
+            );
+            self.call("agent:start", payload, |p, r| p.task_answered(r));
             return;
         }
         self.push_history(&recall_as);
@@ -1483,7 +1797,7 @@ impl Bar {
             match r {
                 Ok(r) => match r["status"].as_str().unwrap_or("") {
                     "walkthrough" => p.clear_field(),
-                    "needs-key" => p.needs_key(Intent::Ask),
+                    "needs-key" => p.needs_key(),
                     "error" => unsent(p),
                     _ => {}
                 },
@@ -1492,25 +1806,216 @@ impl Bar {
         });
     }
 
-    /// Enter with no provider connected (U23).
-    fn needs_key(&self, what: Intent) {
+    /// `agent:start` answered, or ran out of time. Only "started" (and
+    /// "offline", which the notice explains) keeps the field empty: every
+    /// other answer gives the words back, so nothing typed is ever lost and
+    /// a second Enter can try again.
+    fn task_answered(&self, r: Result<Value, String>) {
+        let Some((text, lock)) = self.st.borrow_mut().pending.take() else {
+            self.late_answer(&r);
+            return;
+        };
+        let begun = std::mem::take(&mut self.st.borrow_mut().begun);
+        let status = start_status(&r, begun);
+        // No answer in time gives the words back, and remembers them: the
+        // real answer may still come.
+        if status == "failed" && matches!(&r, Err(e) if e == NO_ANSWER) {
+            self.st.borrow_mut().late = Some(text.clone());
+        }
+        self.start_timer.stop();
+        self.render_placeholder();
+        let started = matches!(status.as_str(), "started" | "offline");
+        if started {
+            if self.text().is_empty() {
+                self.clear_field();
+            }
+        } else if self.text().is_empty() {
+            self.set_field(&text);
+            self.st.borrow_mut().lock = lock;
+        }
+        let hint = match status.as_str() {
+            "failed" => "Couldn't start the task. Press Enter to try again.",
+            "busy" => "A task is already running. Esc stops it.",
+            "unsupported" => "Doing tasks needs Windows.",
+            // Waiting on consent, or no connection yet: the notice or the
+            // question on screen says so.
+            _ => "",
+        };
+        self.st.borrow_mut().hint = hint.to_string();
+        self.classify_now();
+        self.render_examples();
+        if status == "needs-key" {
+            self.needs_key();
+        }
+    }
+
+    /// `agent:begin`: the task's window has opened with this task in it.
+    /// The bar stops saying "Starting", and words it gave back after a long
+    /// wait go with the "Couldn't start" line. The window opens before the
+    /// task is claimed, so a bar still waiting keeps the words until
+    /// `agent:start` answers: "busy" gives them back with its line.
+    fn task_began(&self, task: &str) {
+        let what = {
+            let st = self.st.borrow();
+            began(
+                task,
+                st.pending.as_ref().map(|(t, _)| t.as_str()),
+                st.late.as_deref(),
+                &self.text(),
+            )
+        };
+        match what {
+            Began::Waited => {
+                self.st.borrow_mut().begun = true;
+                self.render_token();
+            }
+            Began::GaveBack => {
+                let mut st = self.st.borrow_mut();
+                st.late = None;
+                st.hint.clear();
+                drop(st);
+                self.clear_field();
+                self.render_status();
+            }
+            Began::SameWords => self.clear_field(),
+            Began::Elsewhere => {}
+        }
+    }
+
+    /// `agent:start` answered after its wait ran out and the words had been
+    /// given back with "Couldn't start the task". If it did start, that line
+    /// is wrong and the words would be sent twice: both go, as long as the
+    /// field still holds exactly what was given back.
+    fn late_answer(&self, r: &Result<Value, String>) {
+        let Some(text) = self.st.borrow_mut().late.take() else {
+            return;
+        };
+        let started = matches!(r, Ok(v) if v["status"].as_str() == Some("started"));
+        if !late_clears(started, &text, &self.text()) {
+            return;
+        }
+        self.st.borrow_mut().hint.clear();
+        self.clear_field();
+        self.render_status();
+    }
+
+    /// Enter with no AI service connected (U23): the notice answers with a
+    /// short wash, and the next Tab goes to its button.
+    fn needs_key(&self) {
         self.render_notice();
         if self.ui.get_notice_text().is_empty() {
             return;
         }
         self.ui.set_notice_nudge(true);
         let off = self.with(|p| p.ui.set_notice_nudge(false));
-        Timer::single_shot(Duration::from_millis(400), off);
-        let who = if what == Intent::Do {
-            "Tasks"
-        } else {
-            "Answers"
-        };
+        Timer::single_shot(Duration::from_millis(600), off);
         self.announce(
-            &format!("{who} need an AI provider. Press Tab to connect one."),
+            "Aevaleron needs an AI service to answer. Press Tab to reach the Connect button.",
             true,
         );
         self.st.borrow_mut().tab_to_notice = true;
+    }
+
+    // -------------------------------------------------------------- ring
+
+    /// The stops Tab makes, in the order they are on screen.
+    fn ring_stops(&self) -> Vec<i32> {
+        let ui = &self.ui;
+        let mut stops = vec![
+            RING_TOKEN,
+            RING_FIELD,
+            RING_MIC,
+            RING_AREA,
+            RING_SETTINGS,
+            RING_MINIMIZE,
+        ];
+        let st = self.st.borrow();
+        if st.menu_open || st.model_open {
+            return stops;
+        }
+        if !ui.get_notice_button().is_empty() {
+            stops.push(RING_NOTICE);
+        }
+        if !ui.get_region_text().is_empty() {
+            stops.push(RING_REGION);
+        }
+        if !ui.get_model_name().is_empty() {
+            stops.push(RING_MODEL);
+        }
+        if !ui.get_target_text().is_empty() {
+            stops.push(RING_TARGET);
+        }
+        stops.extend((0..st.examples_shown.len() as i32).map(|i| RING_EXAMPLE + i));
+        stops
+    }
+
+    fn ring_name(&self, at: i32) -> String {
+        match at {
+            RING_TOKEN => format!("{}, button. Enter chooses.", self.ui.get_token_name()),
+            RING_NOTICE => format!("{}, button", self.ui.get_notice_button()),
+            RING_REGION => "Whole screen, button".into(),
+            RING_TARGET => "New conversation, button".into(),
+            RING_MODEL => "Use the usual model, button".into(),
+            RING_MIC => format!("{}, button", self.ui.get_mic_tip()),
+            RING_AREA => "Ask about one area, button".into(),
+            RING_SETTINGS => "Settings, button".into(),
+            RING_MINIMIZE => "Minimize, button".into(),
+            RING_FIELD => String::new(),
+            i => {
+                let ex = &self.st.borrow().examples_shown;
+                ex.get((i - RING_EXAMPLE).max(0) as usize)
+                    .map(|e| format!("{e}, example"))
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    fn set_ring(&self, at: i32, say: bool) {
+        if std::mem::replace(&mut self.st.borrow_mut().ring, at) == at {
+            return;
+        }
+        self.ui.set_ring(at);
+        if say {
+            self.announce(&self.ring_name(at), false);
+        }
+    }
+
+    /// The ringed thing went away (a notice cleared, the examples left):
+    /// the ring goes back to the field.
+    fn fix_ring(&self) {
+        let at = self.st.borrow().ring;
+        if at != RING_FIELD && !self.ring_stops().contains(&at) {
+            self.set_ring(RING_FIELD, false);
+        }
+    }
+
+    /// Enter or Space on the ringed thing.
+    fn press_ring(&self) {
+        let at = self.st.borrow().ring;
+        self.set_ring(RING_FIELD, false);
+        match at {
+            RING_TOKEN => self.open_menu(),
+            RING_NOTICE => self.open_notice(),
+            RING_REGION => self.invoke("region:clear", Value::Null),
+            RING_TARGET => self.new_conversation(),
+            RING_MODEL => self.clear_pin(true),
+            RING_MIC => self.mic_toggle(),
+            RING_AREA => self.invoke("region:pick", Value::Null),
+            RING_SETTINGS => self.invoke("overlay:open-settings", Value::Null),
+            RING_MINIMIZE => self.invoke("overlay:minimize", Value::Null),
+            i if (RING_EXAMPLE..RING_REGION).contains(&i) => {
+                let ex = self
+                    .st
+                    .borrow()
+                    .examples_shown
+                    .get((i - RING_EXAMPLE) as usize)
+                    .cloned();
+                if let Some(ex) = ex {
+                    self.use_example(&ex);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn open_notice(&self) {
@@ -1524,6 +2029,10 @@ impl Bar {
     }
 
     fn on_enter(&self, alt: bool) {
+        // A task is on its way: a second Enter does not start another.
+        if self.st.borrow().pending.is_some() {
+            return;
+        }
         let waiting = self.reply_state();
         let typed = self.text().trim().to_string();
         if waiting == "asking" {
@@ -1584,6 +2093,7 @@ impl Bar {
         };
         self.set_field(&next_text);
         self.set_lock(None, false);
+        // A recalled line carries the prefix it was sent with.
         self.take_prefix();
         self.classify_now();
         let len = self.text().len() as i32;
@@ -1689,6 +2199,7 @@ impl Bar {
             (',', false, false) => self.invoke("overlay:open-settings", Value::Null),
             ('h', false, false) => self.invoke("overlay:open-history", Value::Null),
             ('m', false, false) => self.invoke("overlay:minimize", Value::Null),
+            ('m', false, true) => self.mic_toggle(),
             _ => return false,
         }
         true
@@ -1714,17 +2225,22 @@ impl Bar {
                 self.invoke("hud:exit", Value::Null);
                 return true;
             }
+            if k.vk == VK_ESCAPE {
+                // The global Esc does this too; this is for when another
+                // app holds that key. The bar goes back where it was.
+                crate::shell::async_runtime::spawn(async {
+                    crate::windows::cancel_hud(&crate::shell::AppHandle::get());
+                });
+                return true;
+            }
             return false;
         }
         if mode == "pill" {
-            if k.ctrl || k.alt || k.meta {
-                return false;
-            }
-            if let Some(c) = k.ch {
-                let c = if k.shift { c.to_ascii_uppercase() } else { c };
-                self.st.borrow_mut().early.push((c, Instant::now()));
-                return true;
-            }
+            // The orb is never a keyboard stop: its window does not take
+            // focus, and the shortcut or F6 from an answer opens the bar.
+            // Not taken here: the character Windows composes for the key
+            // (WM_CHAR, so a shifted symbol or an accent is itself) comes
+            // through the page's early-key and is kept for the open.
             return false;
         }
         if mode != "panel" {
@@ -1741,14 +2257,34 @@ impl Bar {
         if self.model_key(k) || self.menu_key(k) {
             return true;
         }
-        if self.st.borrow().notice_focused {
-            if matches!(k.vk, VK_RETURN | VK_SPACE) && !k.ctrl && !k.alt {
-                self.st.borrow_mut().notice_focused = false;
-                self.open_notice();
+        if k.vk == VK_TAB && !k.ctrl && !k.alt && !k.meta {
+            let stops = self.ring_stops();
+            let jump = !k.shift
+                && std::mem::take(&mut self.st.borrow_mut().tab_to_notice)
+                && stops.contains(&RING_NOTICE);
+            let at = self.st.borrow().ring;
+            let next = if jump {
+                RING_NOTICE
+            } else {
+                next_stop(&stops, at, if k.shift { -1 } else { 1 })
+            };
+            self.close_menu(false);
+            self.hide_tip();
+            self.set_ring(next, true);
+            return true;
+        }
+        if self.st.borrow().ring != RING_FIELD {
+            let plain = !k.ctrl && !k.alt && !k.meta;
+            if plain && matches!(k.vk, VK_RETURN | VK_SPACE) {
+                self.press_ring();
                 return true;
             }
-            self.st.borrow_mut().notice_focused = false;
-            self.ui.set_notice_nudge(false);
+            // Esc comes back to the field; anything else goes on as if the
+            // ring had been there all along (typing types).
+            self.set_ring(RING_FIELD, false);
+            if plain && k.vk == VK_ESCAPE {
+                return true;
+            }
         }
         // Ctrl+1 asks, Ctrl+2 does, by the physical key.
         if k.ctrl && !k.alt && !k.shift && !k.meta {
@@ -1790,18 +2326,6 @@ impl Bar {
         if k.vk == VK_TAB && k.ctrl && !k.alt {
             self.cycle_target(if k.shift { -1 } else { 1 });
             return true;
-        }
-        if k.vk == VK_TAB && !k.shift && !k.alt && !k.ctrl {
-            let to_notice =
-                self.st.borrow().tab_to_notice && !self.ui.get_notice_button().is_empty();
-            if to_notice {
-                let mut st = self.st.borrow_mut();
-                st.tab_to_notice = false;
-                st.notice_focused = true;
-                drop(st);
-                self.ui.set_notice_nudge(true);
-                return true;
-            }
         }
         if matches!(k.vk, VK_UP | VK_DOWN) && !k.alt && !k.shift && !k.ctrl && in_field {
             let dir = if k.vk == VK_UP { -1 } else { 1 };
@@ -1881,6 +2405,17 @@ impl Bar {
         });
     }
 
+    /// The mic from the keyboard (Ctrl+Shift+M, or Enter on its ring stop):
+    /// one press starts listening, the next keeps what was said.
+    fn mic_toggle(&self) {
+        self.st.borrow_mut().mic_pressed = None;
+        if self.st.borrow().mic == "listening" {
+            self.mic_stop();
+        } else {
+            self.mic_start();
+        }
+    }
+
     fn mic_stop(&self) {
         if self.st.borrow().mic != "listening" {
             return;
@@ -1933,7 +2468,7 @@ impl Bar {
                     let field = self.text();
                     self.ui.invoke_focus_input();
                     self.set_field(&joined(&field, &text));
-                    self.on_input();
+                    self.changed(false);
                     self.announce(&text, false);
                 }
             }
@@ -2041,6 +2576,11 @@ impl super::Page for Bar {
                     self.with(|p| p.ui.set_hud_snapped(false)),
                 );
             }
+            "bar:focused" => self.on_focused(),
+            // An announcement handed to this window (windows::announce has
+            // already raised it for a screen reader): the page keeps the
+            // words as its live text.
+            "a11y:say" => self.ui.set_said(s(p, "text").into()),
             "bar:clear" => {
                 self.clear_field();
                 self.ui.invoke_focus_input();
@@ -2079,11 +2619,7 @@ impl super::Page for Bar {
                 self.render_examples();
                 self.on_enter(false);
             }
-            "agent:begin" => {
-                if self.text().trim() == s(p, "task").trim() {
-                    self.clear_field();
-                }
-            }
+            "agent:begin" => self.task_began(&s(p, "task")),
             "buddy:watch" => {
                 let sel = s(p, "selector");
                 self.st.borrow_mut().watch = Some(sel).filter(|x| !x.is_empty());
@@ -2141,11 +2677,11 @@ impl super::Page for Bar {
             "field-at" => self
                 .screen_px("#query-input")
                 .map_or(Value::Null, |(x, y)| json!([x, y])),
+            "hint" => json!(ui.get_hint_text().to_string()),
+            "said" => json!(ui.get_said().to_string()),
+            "ring" => json!(self.st.borrow().ring),
             "text" => {
-                let mut parts = Vec::new();
-                if !ui.get_token_rest() {
-                    parts.push(ui.get_token_name().to_string());
-                }
+                let mut parts = vec![ui.get_token_name().to_string()];
                 for t in [ui.get_text(), ui.get_notice_text(), ui.get_status_text()] {
                     if !t.is_empty() {
                         parts.push(t.to_string());
@@ -2167,7 +2703,9 @@ impl super::Page for Bar {
             &self.tip_timer,
             &self.resize_timer,
             &self.fold_timer,
-            &self.ready_timer,
+            &self.focus_timer,
+            &self.flip_timer,
+            &self.start_timer,
             &self.snap_timer,
             &self.mic_note_timer,
         ] {
@@ -2185,6 +2723,128 @@ mod tests {
         assert_eq!(strip_prefix("?what is this"), "what is this");
         assert_eq!(strip_prefix("> rename files"), "rename files");
         assert_eq!(strip_prefix("?"), "");
+    }
+
+    #[test]
+    fn a_prefix_counts_only_when_typed_at_the_start() {
+        assert!(typed_prefix("", ">"));
+        assert!(typed_prefix("open mail", ">open mail"));
+        assert!(typed_prefix("what", "?what"));
+        // Pasted over an empty field, or typed in the middle or at the end.
+        assert!(!typed_prefix("", ">open mail"));
+        assert!(!typed_prefix("a b", "a >b"));
+        assert!(!typed_prefix("why", "why?"));
+        assert!(!typed_prefix("x", "ax"));
+    }
+
+    #[test]
+    fn a_begun_task_keeps_its_words_until_the_start_answers() {
+        // The window opened: no more "Starting", and the words still wait.
+        assert!(starting(true, false));
+        assert!(!starting(true, true));
+        assert!(!starting(false, false));
+        // "busy" after the window opened is still "busy": the words come
+        // back with "A task is already running."
+        let busy = Ok(json!({ "status": "busy" }));
+        assert_eq!(start_status(&busy, true), "busy");
+        // Silence fails a start that showed nothing, not one whose window
+        // is open.
+        let quiet = Err(NO_ANSWER.to_string());
+        assert_eq!(start_status(&quiet, false), "failed");
+        assert_eq!(start_status(&quiet, true), "started");
+        assert_eq!(start_status(&Err("pipe".into()), true), "failed");
+    }
+
+    #[test]
+    fn early_keys_keep_what_was_typed() {
+        assert!(early_char('>') && early_char('?') && early_char('A') && early_char('\u{e9}'));
+        // Enter, Esc, Backspace and Slint's codes for arrows are not text.
+        assert!(!early_char('\n') && !early_char('\u{1b}') && !early_char('\u{8}'));
+        assert!(!early_char('\u{f700}'));
+    }
+
+    #[test]
+    fn tab_walks_the_ring_both_ways() {
+        let stops = [
+            RING_TOKEN,
+            RING_FIELD,
+            RING_NOTICE,
+            RING_EXAMPLE,
+            RING_EXAMPLE + 1,
+        ];
+        assert_eq!(next_stop(&stops, RING_FIELD, 1), RING_NOTICE);
+        assert_eq!(next_stop(&stops, RING_FIELD, -1), RING_TOKEN);
+        assert_eq!(next_stop(&stops, RING_EXAMPLE + 1, 1), RING_TOKEN);
+        assert_eq!(next_stop(&stops, RING_TOKEN, -1), RING_EXAMPLE + 1);
+        assert_eq!(next_stop(&[], RING_FIELD, 1), RING_FIELD);
+    }
+
+    #[test]
+    fn the_hint_says_what_enter_does() {
+        let empty = hint_for(true, Intent::Ask, false, false, "");
+        assert!(empty.contains("screen") && empty.contains("Alt+Enter"));
+        assert_eq!(hint_for(false, Intent::Ask, false, false, ""), "");
+        assert!(hint_for(false, Intent::Ask, false, true, "").contains("task"));
+        assert!(hint_for(false, Intent::Do, false, false, "").contains("answers instead"));
+        assert!(hint_for(true, Intent::Do, true, false, "").contains("Backspace"));
+        assert_eq!(hint_for(true, Intent::Ask, false, false, "asking"), "");
+        // The empty bar is where @ is taught, and every line names the app
+        // instead of "it".
+        assert!(empty.contains("@ picks a model"));
+        assert!(!hint_for(true, Intent::Ask, true, false, "").contains(" it "));
+    }
+
+    #[test]
+    fn a_late_start_takes_the_given_back_words_away() {
+        assert!(late_clears(true, "rename these", "rename these"));
+        // Edited since, or it never started: the words stay.
+        assert!(!late_clears(true, "rename these", "rename those"));
+        assert!(!late_clears(false, "rename these", "rename these"));
+    }
+
+    #[test]
+    fn a_task_that_began_settles_what_the_bar_said() {
+        // Still waiting on agent:start: this is the start.
+        assert_eq!(
+            began("rename these", Some(" rename these "), None, ""),
+            Began::Waited
+        );
+        // The wait ran out and the words came back: they go, unless edited.
+        assert_eq!(
+            began("rename these", None, Some("rename these"), "rename these"),
+            Began::GaveBack
+        );
+        assert_eq!(
+            began("rename these", None, Some("rename these"), "rename those"),
+            Began::Elsewhere
+        );
+        // Started from somewhere else with the same words in the field.
+        assert_eq!(
+            began("rename these", None, None, "rename these "),
+            Began::SameWords
+        );
+        // Another task: the bar keeps what it has.
+        assert_eq!(
+            began("sort mail", Some("rename these"), None, "x"),
+            Began::Elsewhere
+        );
+        assert_eq!(began("", Some(""), None, ""), Began::Elsewhere);
+    }
+
+    #[test]
+    fn the_ring_reaches_the_capsule_buttons() {
+        let stops = [
+            RING_TOKEN,
+            RING_FIELD,
+            RING_MIC,
+            RING_AREA,
+            RING_SETTINGS,
+            RING_MINIMIZE,
+        ];
+        assert_eq!(next_stop(&stops, RING_FIELD, 1), RING_MIC);
+        assert_eq!(next_stop(&stops, RING_MINIMIZE, 1), RING_TOKEN);
+        assert_eq!(next_stop(&stops, RING_MIC, -1), RING_FIELD);
+        assert!(mic_label("idle").contains("Ctrl+Shift+M"));
     }
 
     #[test]
@@ -2209,7 +2869,7 @@ mod tests {
         let st = json!({ "hasKey": false });
         assert_eq!(
             notice_for(&st, Intent::Do).unwrap().0,
-            "Tasks need an AI provider."
+            notice_for(&st, Intent::Ask).unwrap().0
         );
         let st = json!({ "hasKey": true, "captureOk": false });
         assert!(notice_for(&st, Intent::Ask).is_some());

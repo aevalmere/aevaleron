@@ -95,6 +95,12 @@ pub struct Session {
     /// The agent's last reply, for agents that send it before Stop.
     pub pending_text: String,
     pub working_since: u64,
+    /// Milliseconds spent busy since this app first saw the session.
+    pub worked_ms: u64,
+    /// When the open permission prompt appeared, and the last reminder
+    /// about it.
+    pub blocked_since: u64,
+    pub reminded_at: u64,
     /// Insertion order is start order.
     pub subagents: Vec<(String, Subagent)>,
     stopped_early: HashSet<String>,
@@ -108,6 +114,15 @@ impl Session {
     /// Where it runs, as shown after the title.
     pub fn place(&self) -> String {
         specs::place(&self.agent, &self.host)
+    }
+
+    /// What people call the agent: "Claude Code", "Codex". A chat app goes
+    /// by its own name ("ChatGPT"), which is its label.
+    pub fn agent_name(&self) -> String {
+        if self.agent == "chat" && !self.label.is_empty() {
+            return self.label.clone();
+        }
+        specs::name_of(&self.agent).to_string()
     }
 
     /// The last folder of the working directory.
@@ -250,6 +265,24 @@ pub struct CardRequest {
     /// the last background subagent finishing. Settings decide whether these
     /// show a card.
     pub background: bool,
+    /// How long the turn that just ended took, in milliseconds; 0 when it
+    /// is not known. Short turns can be left without a card.
+    pub turn_ms: u64,
+    /// Sent by the agent itself with `--notify`.
+    pub from_agent: bool,
+    /// What people call the agent behind the card ("Claude Code", "Codex"),
+    /// so a card it wrote itself can say who wrote it. Empty for the app's
+    /// own messages and when the agent is not known.
+    pub agent: String,
+}
+
+/// How long the turn under way has run.
+fn turn_length(s: &Session, now: u64) -> u64 {
+    if s.working_since == 0 {
+        0
+    } else {
+        now.saturating_sub(s.working_since)
+    }
 }
 
 fn card(
@@ -268,6 +301,9 @@ fn card(
         detail,
         wants_snippet: false,
         background,
+        turn_ms: 0,
+        from_agent: false,
+        agent: s.agent_name(),
     }
 }
 
@@ -302,6 +338,96 @@ impl SessionBook {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    /// Every session, newest event first.
+    pub fn all(&self) -> Vec<&Session> {
+        let mut list: Vec<&Session> = self.map.values().collect();
+        list.sort_by(|a, b| b.last_event.cmp(&a.last_event).then(a.id.cmp(&b.id)));
+        list
+    }
+
+    /// The agents with a session at work, one entry per busy session.
+    pub fn busy_agents(&self) -> Vec<&str> {
+        self.map
+            .values()
+            .filter(|s| s.busy())
+            .map(|s| s.agent.as_str())
+            .collect()
+    }
+
+    /// The session an agent's command came from: by its agent process, else
+    /// by the folder it ran in.
+    pub fn find(&self, pid: u32, pid_start: u64, cwd: &str) -> Option<&Session> {
+        let all = self.all();
+        if pid != 0 {
+            let by_pid = all.iter().find(|s| {
+                s.pid == pid && (pid_start == 0 || s.pid_start == 0 || s.pid_start == pid_start)
+            });
+            if let Some(s) = by_pid {
+                return Some(*s);
+            }
+        }
+        let want = cwd.trim_end_matches(['\\', '/']);
+        if want.is_empty() {
+            return None;
+        }
+        all.into_iter().find(|s| {
+            s.cwd
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(want)
+        })
+    }
+
+    /// Busy sessions other than the one asking, which a sleep or shutdown
+    /// would cut off. The asker is known by its session or its process.
+    pub fn busy_blockers(&self, pid: u32, pid_start: u64, asker: Option<&str>) -> Vec<&Session> {
+        self.all()
+            .into_iter()
+            .filter(|s| {
+                let same_process =
+                    s.pid != 0 && s.pid == pid && (pid_start == 0 || s.pid_start == pid_start);
+                s.busy() && asker != Some(s.id.as_str()) && !same_process
+            })
+            .collect()
+    }
+
+    /// Adds time to every busy session's total.
+    pub fn credit(&mut self, ms: u64) {
+        if ms == 0 {
+            return;
+        }
+        for s in self.map.values_mut().filter(|s| s.busy()) {
+            s.worked_ms += ms;
+        }
+    }
+
+    /// A card again for each session still waiting on a permission prompt,
+    /// once per `every` milliseconds.
+    pub fn reminders(&mut self, now: u64, every: u64) -> Vec<CardRequest> {
+        let due: Vec<String> = self
+            .all()
+            .into_iter()
+            .filter(|s| {
+                s.blocked && now.saturating_sub(s.reminded_at.max(s.blocked_since)) >= every
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        let mut list = Vec::new();
+        for id in due {
+            let child = self.get(&id).is_some_and(|s| self.parent_of(s).is_some());
+            let Some(s) = self.map.get_mut(&id) else {
+                continue;
+            };
+            s.reminded_at = now;
+            let waited = duration(now.saturating_sub(s.blocked_since) / 1000);
+            // The project in the title, as on the first card for this
+            // prompt, and the agent by name below it, as there.
+            let title = format!("{} still needs you", s.project());
+            let detail = format!("{} has been waiting {waited}.", s.agent_name());
+            list.push(card(s, CardKind::NeedsYou, title, detail, child));
+        }
+        list
     }
 
     /// Whether a coding agent's hooks already report a busy session in this
@@ -541,6 +667,7 @@ impl SessionBook {
                 // Only Claude Code's transcript format is known well enough
                 // to read the reply from.
                 c.wants_snippet = reply.is_empty() && claude;
+                c.turn_ms = turn_length(s, now);
                 Some(c)
             }
             "StopFailure" => {
@@ -573,7 +700,9 @@ impl SessionBook {
                         s.notified_since_prompt = true;
                         let title = format!("{} is waiting", s.project());
                         let detail = or_default(&e.message, "Ready for your next prompt.");
-                        Some(card(s, CardKind::Done, title, detail, child))
+                        let mut c = card(s, CardKind::Done, title, detail, child);
+                        c.turn_ms = turn_length(s, now);
+                        Some(c)
                     }
                     "permission_prompt"
                     | "elicitation_dialog"
@@ -581,9 +710,15 @@ impl SessionBook {
                     | "agent_needs_input" => {
                         // Still mid-turn: the PC stays awake, and the human
                         // is asked for.
+                        if !s.blocked {
+                            s.blocked_since = now;
+                            s.reminded_at = 0;
+                        }
                         s.blocked = true;
                         let title = format!("{} needs you", s.project());
-                        let detail = or_default(&e.message, "Claude is asking for permission.");
+                        // Named, since seven agents come through here.
+                        let asking = format!("{} is asking for permission.", s.agent_name());
+                        let detail = or_default(&e.message, &asking);
                         Some(card(s, CardKind::NeedsYou, title, detail, child))
                     }
                     _ => None,
@@ -743,6 +878,27 @@ pub fn status_text(s: &Session, now: u64) -> String {
 /// A subagent's line: "running 4m".
 pub fn subagent_text(a: &Subagent, now: u64) -> String {
     join("running", &age(now.saturating_sub(a.started)), "")
+}
+
+/// A length of time in words: "under a minute", "12m", "1h 5m".
+pub fn duration(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    if minutes < 1 {
+        "under a minute".to_string()
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    }
+}
+
+/// "1h 4m worked", or nothing under a minute.
+pub fn worked_text(s: &Session) -> String {
+    if s.worked_ms < 60_000 {
+        String::new()
+    } else {
+        format!("{} worked", duration(s.worked_ms / 1000))
+    }
 }
 
 // ----------------------------------------------------------------- snippet
@@ -1114,5 +1270,112 @@ mod tests {
         assert!(HookEvent::from_envelope("{}").is_none());
         assert!(HookEvent::from_envelope(r#"{"raw":"[]"}"#).is_none());
         assert!(HookEvent::from_envelope(r#"{"raw":"{}"}"#).is_none());
+    }
+
+    #[test]
+    fn a_command_finds_its_session_by_process_then_by_folder() {
+        let mut book = SessionBook::default();
+        let mut a = ev("UserPromptSubmit", "a");
+        a.pid = 10;
+        a.pid_start = 77;
+        book.apply(&a, 1);
+        book.apply(&ev("UserPromptSubmit", "b"), 2);
+        assert_eq!(book.find(10, 77, "").unwrap().id, "a");
+        // A start time that is not known still matches the process.
+        assert_eq!(book.find(10, 0, "C:\\elsewhere").unwrap().id, "a");
+        // Another start time is another process: the folder decides.
+        assert_eq!(book.find(10, 78, "c:\\CODE\\b\\").unwrap().id, "b");
+        assert!(book.find(10, 78, "C:\\nowhere").is_none());
+        assert!(book.find(0, 0, "").is_none());
+        assert_eq!(book.busy_agents().len(), 2);
+        assert_eq!(book.all()[0].id, "b", "the newest event leads");
+    }
+
+    #[test]
+    fn busy_sessions_other_than_the_asker_block_a_power_off() {
+        let mut book = SessionBook::default();
+        let mut a = ev("UserPromptSubmit", "a");
+        a.pid = 10;
+        a.pid_start = 77;
+        book.apply(&a, 1);
+        book.apply(&ev("UserPromptSubmit", "b"), 2);
+        book.apply(&ev("UserPromptSubmit", "c"), 3);
+        book.apply(&ev("Stop", "c"), 4);
+        let ids = |list: Vec<&Session>| list.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        // Nobody in particular asks: every busy session is in the way.
+        assert_eq!(ids(book.busy_blockers(0, 0, None)), ["b", "a"]);
+        // The asker does not block itself, known by session or by process.
+        assert_eq!(ids(book.busy_blockers(0, 0, Some("a"))), ["b"]);
+        assert_eq!(ids(book.busy_blockers(10, 77, None)), ["b"]);
+        assert_eq!(
+            ids(book.busy_blockers(10, 0, Some("b"))),
+            Vec::<String>::new()
+        );
+        // The same pid with another start time is some other program.
+        assert_eq!(ids(book.busy_blockers(10, 5, None)), ["b", "a"]);
+    }
+
+    #[test]
+    fn a_session_that_still_needs_you_is_brought_up_again() {
+        let mut book = SessionBook::default();
+        book.apply(&ev("UserPromptSubmit", "site"), 0);
+        let mut ask = ev("Notification", "site");
+        ask.notification_type = "permission_prompt".into();
+        book.apply(&ask, MIN);
+        assert!(
+            book.reminders(5 * MIN, 5 * MIN).is_empty(),
+            "four minutes in"
+        );
+        let again = book.reminders(6 * MIN, 5 * MIN);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].title, "site still needs you");
+        // The agent by name: a reminder is read on its own, long after the
+        // first card went.
+        assert_eq!(again[0].detail, "Claude Code has been waiting 5m.");
+        assert_eq!(again[0].kind, CardKind::NeedsYou);
+        // Once per interval, counted from the last reminder.
+        assert!(book.reminders(10 * MIN, 5 * MIN).is_empty());
+        assert_eq!(
+            book.reminders(11 * MIN, 5 * MIN)[0].detail,
+            "Claude Code has been waiting 10m."
+        );
+        // The same prompt asked again does not start the wait over.
+        book.apply(&ask, 12 * MIN);
+        assert_eq!(book.get("site").unwrap().blocked_since, MIN);
+        // Answered: nothing more to say, and the next prompt counts anew.
+        book.apply(&ev("UserPromptSubmit", "site"), 13 * MIN);
+        assert!(book.reminders(60 * MIN, 5 * MIN).is_empty());
+        book.apply(&ask, 61 * MIN);
+        assert_eq!(book.get("site").unwrap().blocked_since, 61 * MIN);
+        assert!(book.reminders(62 * MIN, 5 * MIN).is_empty());
+    }
+
+    #[test]
+    fn busy_time_adds_up_and_a_finish_knows_its_turn() {
+        let mut book = SessionBook::default();
+        book.apply(&ev("UserPromptSubmit", "a"), 1_000);
+        book.apply(&ev("UserPromptSubmit", "b"), 1_000);
+        book.apply(&ev("Interrupt", "b"), 2_000);
+        book.credit(5_000);
+        book.credit(0);
+        assert_eq!(book.get("a").unwrap().worked_ms, 5_000);
+        assert_eq!(
+            book.get("b").unwrap().worked_ms,
+            0,
+            "idle sessions earn nothing"
+        );
+        assert_eq!(worked_text(book.get("a").unwrap()), "");
+        book.credit(64 * MIN);
+        assert_eq!(worked_text(book.get("a").unwrap()), "1h 4m worked");
+        let mut stop = ev("Stop", "a");
+        stop.last_assistant = "ok".into();
+        let c = book.apply(&stop, 1_000 + 90_000).unwrap();
+        assert_eq!(c.turn_ms, 90_000);
+        assert!(!c.from_agent);
+        assert_eq!(duration(0), "under a minute");
+        assert_eq!(duration(59), "under a minute");
+        assert_eq!(duration(60), "1m");
+        assert_eq!(duration(2 * 3600), "2h 0m");
+        assert_eq!(duration(3900), "1h 5m");
     }
 }

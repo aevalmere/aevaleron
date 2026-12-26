@@ -83,6 +83,44 @@ pub fn write(scope: &str, detail: &str) {
     }
 }
 
+/// Where a run that is not the app writes its errors: errors.log in the
+/// app's data folder when that folder is there, else a file of its own in
+/// the temp folder. The data folder is never made for it.
+fn side_log(user_data: &Path, temp: &Path) -> PathBuf {
+    if user_data.is_dir() {
+        user_data.join("errors.log")
+    } else {
+        temp.join("aevaleron-errors.log")
+    }
+}
+
+/// For a run that does one job and ends (`--uninstall-agents`): what it
+/// logs, and a panic, reach a file (`side_log`) and nothing else happens.
+/// No toast, since there is no app to speak of, and no folder is made:
+/// `install` makes the data folder, and this runs before an AevalBuddy
+/// profile is adopted (`paths::adopt_old_name`), which only happens while
+/// that folder does not exist yet.
+pub fn log_only(user_data: &Path) {
+    let _ = LOG.set(side_log(user_data, &std::env::temp_dir()));
+    std::panic::set_hook(Box::new(|info| {
+        write("panic", &panic_detail(info));
+    }));
+}
+
+/// What a panic was and where, with the stack.
+fn panic_detail(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let msg = message(info.payload());
+    let at = info
+        .location()
+        .map(|l| format!("{}:{}", l.file(), l.line()))
+        .unwrap_or_default();
+    let guarded = GUARDED.with(Cell::get) > 0;
+    let trace = std::backtrace::Backtrace::force_capture();
+    let current = thread::current();
+    let name = current.name().unwrap_or("unnamed");
+    format!("{msg}\n    at {at}\n    thread {name}, guarded {guarded}\n{trace}")
+}
+
 pub fn file() -> Option<&'static PathBuf> {
     LOG.get()
 }
@@ -150,17 +188,8 @@ pub fn install(user_data: &Path) {
     let _ = MAIN.set(thread::current().id());
     let _ = fs::create_dir_all(user_data);
     std::panic::set_hook(Box::new(|info| {
-        let msg = message(info.payload());
-        let at = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
-            .unwrap_or_default();
         let guarded = GUARDED.with(Cell::get) > 0;
-        let trace = std::backtrace::Backtrace::force_capture();
-        let current = thread::current();
-        let name = current.name().unwrap_or("unnamed");
-        let detail = format!("{msg}\n    at {at}\n    thread {name}, guarded {guarded}");
-        write("panic", &format!("{detail}\n{trace}"));
+        write("panic", &panic_detail(info));
         match toast_for(guarded, on_main_thread()) {
             Toast::ByGuard => {}
             Toast::HasToRestart => announce_fatal(),
@@ -261,6 +290,30 @@ mod tests {
         let len = fs::metadata(&p).unwrap().len();
         assert!(len < 140 * 1024, "kept {len}");
         assert!(iso_now().ends_with('Z'));
+    }
+
+    #[test]
+    fn a_side_run_logs_beside_the_settings_and_makes_no_folder() {
+        let dir = temp("side");
+        let (there, absent) = (dir.join("data"), dir.join("never-made"));
+        fs::create_dir_all(&there).unwrap();
+        // The data folder exists: its errors.log.
+        assert_eq!(side_log(&there, &dir), there.join("errors.log"));
+        // It does not: a file in the temp folder, and the data folder is
+        // still not there after a line was written, so an old profile can
+        // still be adopted at the next start.
+        let log = side_log(&absent, &dir);
+        assert_eq!(log, dir.join("aevaleron-errors.log"));
+        write_to(&log, "agents-uninstall", "left: ~/.codex/hooks.json");
+        assert!(!absent.exists());
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(
+            text.contains("] agents-uninstall\nleft: ~/.codex/hooks.json"),
+            "{text}"
+        );
+        // Writing into a folder that is not there makes nothing either.
+        write_to(&absent.join("errors.log"), "s", "d");
+        assert!(!absent.exists());
     }
 
     /// The errors.log the guards write to in this test binary.

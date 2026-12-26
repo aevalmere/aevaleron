@@ -9,7 +9,13 @@
 //! - layered: per-pixel alpha through UpdateLayeredWindow, for what has to
 //!   be see-through (the bar and its menus, the orb, the area picker, the
 //!   lens, the pointer, the voice pill). A fully transparent pixel takes no
-//!   clicks, so their margins fall through to the app underneath.
+//!   clicks, so their margins fall through to the app underneath. A pixel
+//!   that holds only a glass plate's soft shadow (ui::glass::only_shadow)
+//!   must not take one either, and that needs more than a hit-test answer:
+//!   see "the shadow and the mouse" below.
+//!
+//! Glass (src/ui/glass.rs) hears from here when a window shows, hides,
+//! moves, changes size or scale, or goes: its plates follow.
 //!
 //! The event loop sleeps in MsgWaitForMultipleObjectsEx until a message, a
 //! Slint timer, or a closure posted from another thread (`post`) is due:
@@ -23,9 +29,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use slint::platform::software_renderer::{
-    PremultipliedRgbaColor, RepaintBufferType, SoftwareRenderer, TargetPixel,
-};
+use slint::platform::software_renderer::{RepaintBufferType, SoftwareRenderer};
 use slint::platform::{
     Clipboard, EventLoopProxy, Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
 };
@@ -33,9 +37,9 @@ use slint::{EventLoopError, LogicalPosition, LogicalSize, PlatformError};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, GetDC, ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BLENDFUNCTION, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, ReleaseDC, ScreenToClient, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -45,12 +49,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IsWindow,
-    IsWindowVisible, IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindowIndirect, IDC_ARROW, MSG, UPDATELAYEREDWINDOWINFO,
-    WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindowIndirect, IDC_ARROW, MSG, UPDATELAYEREDWINDOWINFO, WNDCLASSEXW,
 };
+
+/// The pixel a window is drawn in, and the frame's drawing: both live in
+/// the small crate `raster`, which builds at full speed (see its docs).
+pub use aeval_raster::Bgra;
 
 use super::Result as ShellResult;
 
@@ -65,6 +73,7 @@ mod c {
     pub const WM_PAINT: u32 = 0x000F;
     pub const WM_CLOSE: u32 = 0x0010;
     pub const WM_ERASEBKGND: u32 = 0x0014;
+    pub const WM_SYSCOLORCHANGE: u32 = 0x0015;
     pub const WM_SHOWWINDOW: u32 = 0x0018;
     pub const WM_SETTINGCHANGE: u32 = 0x001A;
     pub const WM_MOUSEACTIVATE: u32 = 0x0021;
@@ -88,6 +97,7 @@ mod c {
     pub const WM_MOUSEHWHEEL: u32 = 0x020E;
     pub const WM_MOUSELEAVE: u32 = 0x02A3;
     pub const WM_DPICHANGED: u32 = 0x02E0;
+    pub const WM_THEMECHANGED: u32 = 0x031A;
     pub const WM_QUIT: u32 = 0x0012;
     pub const WM_APP: u32 = 0x8000;
 
@@ -99,8 +109,11 @@ mod c {
     pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     pub const WS_EX_LAYERED: u32 = 0x0008_0000;
     pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    pub const GWL_EXSTYLE: i32 = -20;
 
     pub const HTCLIENT: isize = 1;
+    pub const HTTRANSPARENT: isize = -1;
     pub const HTCAPTION: usize = 2;
     pub const MA_NOACTIVATE: isize = 3;
 
@@ -364,32 +377,6 @@ pub struct KeyPress {
 
 pub type KeyHook = Rc<dyn Fn(&KeyPress) -> bool>;
 
-/// One pixel as the DIB holds it: premultiplied alpha, 0xAARRGGBB, which is
-/// what UpdateLayeredWindow and BitBlt read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Bgra(pub u32);
-
-impl TargetPixel for Bgra {
-    fn blend(&mut self, c: PremultipliedRgbaColor) {
-        let v = self.0;
-        let keep = u32::from(255 - c.alpha);
-        let ch = |shift: u32, add: u8| -> u32 {
-            ((((v >> shift) & 0xFF) * keep + 127) / 255 + u32::from(add)).min(255) << shift
-        };
-        self.0 = ch(24, c.alpha) | ch(16, c.red) | ch(8, c.green) | ch(0, c.blue);
-    }
-
-    fn from_rgb(red: u8, green: u8, blue: u8) -> Self {
-        Bgra(0xFF00_0000 | (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue))
-    }
-
-    /// Clear: a layered window's empty pixels let clicks through.
-    fn background() -> Self {
-        Bgra(0)
-    }
-}
-
 pub struct Win {
     window: slint::Window,
     renderer: SoftwareRenderer,
@@ -411,6 +398,10 @@ pub struct Win {
     skip_char: Cell<bool>,
     key_hook: RefCell<Option<KeyHook>>,
     background: Cell<u32>,
+    /// The mouse passes through the whole window right now, because the
+    /// pointer is over a pixel that is only shadow (see "the shadow and
+    /// the mouse").
+    through: Cell<bool>,
 }
 
 impl WindowAdapter for Win {
@@ -618,6 +609,7 @@ fn create_adapter() -> std::result::Result<Rc<Win>, PlatformError> {
             skip_char: Cell::new(false),
             key_hook: RefCell::new(None),
             background: Cell::new(super::sys::theme_background()),
+            through: Cell::new(false),
         }
     });
     WINS.with(|m| m.borrow_mut().insert(hwnd, Rc::downgrade(&win)));
@@ -639,9 +631,9 @@ fn create_adapter() -> std::result::Result<Rc<Win>, PlatformError> {
     Ok(win)
 }
 
-/// Windows 11 rounds and shadows the opaque windows and draws their one
-/// border: a paper-edge hairline (sys::frame_border), on a light frame to
-/// match the paper pages.
+/// Windows 11 rounds and shadows the opaque windows. Its border line is
+/// turned off (sys::frame_border): a surface is set apart by its shadow,
+/// not by an outline. The frame is light, to match the paper pages.
 fn dwm_frame(hwnd: isize) {
     let round: i32 = 2; // DWMWCP_ROUND
     let border: u32 = super::sys::frame_border();
@@ -685,6 +677,12 @@ fn client_size(hwnd: isize) -> slint::PhysicalSize {
 
 fn find(hwnd: isize) -> Option<Rc<Win>> {
     WINS.with(|m| m.try_borrow().ok()?.get(&hwnd)?.upgrade())
+}
+
+/// Whether this is one of the shell's windows, on the UI thread: its
+/// hit test (see "the shadow and the mouse") is then the one to ask.
+pub fn owns(hwnd: isize) -> bool {
+    find(hwnd).is_some()
 }
 
 fn all_windows() -> Vec<Rc<Win>> {
@@ -765,7 +763,9 @@ impl Win {
         // memory per window, not two, and no copy.
         // SAFETY: the DIB holds w*h 32-bit pixels, and Bgra is one u32.
         let out = unsafe { std::slice::from_raw_parts_mut(s.bits.cast::<Bgra>(), w * h) };
-        let region = self.renderer.render(out, w);
+        let began = Instant::now();
+        let region = aeval_raster::render(&self.renderer, out, w);
+        frames::note(began.elapsed());
         if full {
             self.renderer
                 .set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
@@ -831,6 +831,11 @@ impl Win {
                 // frame sends everything.
                 self.dirty.set(true);
                 self.full_next.set(true);
+            } else if full {
+                // A window that has just appeared (or changed size) may
+                // have put its shadow under a pointer that is not moving.
+                drop(surf);
+                self.settle_pointer();
             }
         } else {
             let (x, y) = (rect.left, rect.top);
@@ -853,8 +858,106 @@ impl Win {
         self.dirty.set(true);
     }
 
+    /// What this window shows under a point of the screen.
+    fn under(&self, mut pt: POINT) -> Under {
+        let hwnd = self.hwnd.get();
+        let screen = pt;
+        // SAFETY: our window, a valid point.
+        unsafe { ScreenToClient(hw(hwnd), &mut pt) };
+        let Ok(surf) = self.surface.try_borrow() else {
+            return Under::Solid;
+        };
+        let Some(s) = surf.as_ref() else {
+            return Under::Outside;
+        };
+        if pt.x < 0 || pt.y < 0 || pt.x >= s.w || pt.y >= s.h {
+            return Under::Outside;
+        }
+        // SAFETY: the DIB holds w*h pixels and the point is inside it.
+        let pixel = unsafe { *s.bits.add(pt.y as usize * s.w as usize + pt.x as usize) };
+        if pixel >> 24 == 0 {
+            Under::Clear
+        } else if crate::ui::glass::only_shadow(hwnd, pt.x, pt.y, pixel) {
+            // A window's resize band lies in its shadow (windows/flags.rs).
+            // Passed through, the band could never be reached from outside:
+            // the window would hear nothing from the mouse there.
+            if crate::windows::flags::on_resize_band(hwnd, screen.x, screen.y) {
+                Under::Solid
+            } else {
+                Under::Shadow
+            }
+        } else {
+            Under::Solid
+        }
+    }
+
+    /// Lets the mouse through the whole window, or takes it back.
+    fn pass(&self, on: bool) {
+        if self.through.get() == on {
+            return;
+        }
+        let hwnd = hw(self.hwnd.get());
+        // SAFETY: our window's extended style, read and written whole.
+        let ex = unsafe { GetWindowLongPtrW(hwnd, c::GWL_EXSTYLE) } as u32;
+        if on {
+            if ex & c::WS_EX_TRANSPARENT != 0 {
+                // Click-through already, for its own reason (the pointer's
+                // window, windows/flags.rs): that owner keeps the bit.
+                return;
+            }
+            // SAFETY: as above.
+            unsafe {
+                SetWindowLongPtrW(hwnd, c::GWL_EXSTYLE, (ex | c::WS_EX_TRANSPARENT) as isize)
+            };
+            self.through.set(true);
+            watch_pointer();
+        } else {
+            self.through.set(false);
+            // Whoever else wants the whole window click-through (the
+            // pointer's window and the agents card through buddy.rs, a
+            // window flagged in windows/flags.rs) keeps the bit.
+            let kept = owner_through(self.hwnd.get())
+                || crate::windows::flags::is_click_through(&self.label);
+            if !kept {
+                // SAFETY: as above.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, c::GWL_EXSTYLE, (ex & !c::WS_EX_TRANSPARENT) as isize)
+                };
+            }
+        }
+    }
+
+    /// Puts the click-through bit back when the shadow wants it and
+    /// something else cleared it meanwhile (an owner taking the mouse back
+    /// for its own reason does not know about the shadow).
+    fn hold_through(&self) {
+        let hwnd = hw(self.hwnd.get());
+        // SAFETY: our window's extended style, read and written whole.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, c::GWL_EXSTYLE) as u32;
+            if ex & c::WS_EX_TRANSPARENT == 0 {
+                SetWindowLongPtrW(hwnd, c::GWL_EXSTYLE, (ex | c::WS_EX_TRANSPARENT) as isize);
+            }
+        }
+    }
+
+    /// Looks at where the pointer is now and lets the mouse through, or
+    /// not, to match.
+    fn settle_pointer(&self) {
+        if !self.layered {
+            return;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: a valid out pointer.
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return;
+        }
+        self.pass(passes(self.under(pt), self.buttons.get() != 0));
+    }
+
     /// Frees the pixels of a hidden window; showing it draws them again.
     fn release(&self) {
+        self.pass(false);
         *self.surface.borrow_mut() = None;
         self.dirty.set(true);
         self.full_next.set(true);
@@ -1088,7 +1191,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
-        c::WM_NCHITTEST => return c::HTCLIENT,
+        c::WM_NCHITTEST => {
+            // A glass plate's soft shadow must not eat a click: see "the
+            // shadow and the mouse". The answer here covers a window of
+            // ours underneath; the switch covers every other program.
+            if w.layered {
+                let pt = POINT {
+                    x: (lp & 0xFFFF) as i16 as i32,
+                    y: ((lp >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let through = passes(w.under(pt), w.buttons.get() != 0);
+                w.pass(through);
+                if through {
+                    return c::HTTRANSPARENT;
+                }
+            }
+            return c::HTCLIENT;
+        }
         c::WM_ERASEBKGND => return 1,
         c::WM_PAINT => {
             w.paint();
@@ -1107,6 +1226,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else {
                 w.release();
             }
+            crate::ui::glass::window_shown(key, wp != 0);
+            shown_changed(&w, wp != 0);
         }
         c::WM_SIZE => {
             let size = slint::PhysicalSize::new((lp & 0xFFFF) as u32, ((lp >> 16) & 0xFFFF) as u32);
@@ -1114,6 +1235,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.resized(size);
                 wake();
             }
+            crate::ui::glass::window_resized(key);
             super::window_event(
                 &w.label,
                 key,
@@ -1123,6 +1245,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         c::WM_MOVE => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            crate::ui::glass::window_moved(key);
             super::window_event(
                 &w.label,
                 key,
@@ -1146,6 +1269,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 c::SWP_NOZORDER | c::SWP_NOACTIVATE,
             );
             w.dirty.set(true);
+            crate::ui::glass::window_resized(key);
             super::window_event(
                 &w.label,
                 key,
@@ -1166,6 +1290,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         c::WM_SETTINGCHANGE => {
             super::sys::settings_changed(lp);
+        }
+        c::WM_SYSCOLORCHANGE | c::WM_THEMECHANGED => {
+            super::sys::colours_changed();
         }
         c::WM_MOUSEMOVE => {
             if !w.tracking.get() {
@@ -1251,6 +1378,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         c::WM_DESTROY => {
+            note_through(key, false);
+            shown_changed(&w, false);
+            crate::ui::glass::window_gone(key);
             super::forget_label(&w.label, key);
             super::window_event(&w.label, key, super::WindowEvent::Destroyed);
         }
@@ -1262,6 +1392,331 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn render_dirty() {
     for w in all_windows() {
         w.render();
+    }
+}
+
+// ------------------------------------------------ the shadow and the mouse
+//
+// Windows decides which window a click belongs to before any of our code
+// runs: a layered window owns every pixel whose alpha is not zero. From
+// WM_NCHITTEST we can answer HTTRANSPARENT, but that only hands the click
+// on to a window underneath that belongs to this same thread. Over another
+// program's window the click is lost. The one switch that passes the mouse
+// to another process is WS_EX_TRANSPARENT, and it is for the whole window.
+//
+// So the moment the pointer is found over a pixel that is only shadow (by
+// the hit test Windows sends for every mouse move, or by a look at the
+// pointer after a window's first frame), the window is switched to let the
+// mouse through. It then hears nothing from the mouse, so a timer watches
+// the pointer and takes the switch off as soon as the pointer leaves the
+// shadow, for the glass or for anywhere else. The timer runs only while a
+// window is in that state: a pointer parked on a shadow costs one
+// GetCursorPos per tick, and nothing runs otherwise.
+
+/// What a layered window shows under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Under {
+    /// Not over the window, or the window holds no pixels.
+    Outside,
+    /// A fully clear pixel: Windows passes the mouse by itself.
+    Clear,
+    /// Only a glass plate's soft shadow.
+    Shadow,
+    /// Something a person can press.
+    Solid,
+}
+
+/// The windows whose owner wants the whole window click-through for a
+/// reason of its own (`note_through`). The click-through bit has three
+/// writers: the shadow watch here, buddy::pass_mouse and windows::flags.
+/// Each still writes the bit itself; this is how the watch knows, when the
+/// pointer leaves a shadow, that the bit is not its to clear.
+fn owners() -> &'static Mutex<std::collections::HashSet<isize>> {
+    static O: OnceLock<Mutex<std::collections::HashSet<isize>>> = OnceLock::new();
+    O.get_or_init(Default::default)
+}
+
+/// An owner says it wants window `hwnd` click-through (`on`), or no
+/// longer. Any thread. It still sets or clears the bit itself.
+pub fn note_through(hwnd: isize, on: bool) {
+    if on {
+        owners().lock().insert(hwnd);
+    } else {
+        owners().lock().remove(&hwnd);
+    }
+}
+
+fn owner_through(hwnd: isize) -> bool {
+    owners().lock().contains(&hwnd)
+}
+
+/// Whether the mouse should go through the window: over shadow, and not in
+/// the middle of a press that began on the window.
+fn passes(under: Under, held: bool) -> bool {
+    under == Under::Shadow && !held
+}
+
+/// How often the pointer is looked at while a window lets the mouse through.
+const WATCH: Duration = Duration::from_millis(30);
+
+thread_local! {
+    static WATCHER: slint::Timer = slint::Timer::default();
+    static KEEPER: slint::Timer = slint::Timer::default();
+    static KEEP: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    /// The foreground hook of the `while_shown` job (0: not installed),
+    /// and the passes still to run after the last change.
+    static KEEP_HOOK: Cell<isize> = const { Cell::new(0) };
+    static KEEP_LEFT: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The `while_shown` job: how long after its first pass the second one
+/// runs, and what.
+type Kept = (Duration, Rc<dyn Fn()>);
+
+fn watch_pointer() {
+    WATCHER.with(|t| {
+        if !t.running() {
+            t.start(slint::TimerMode::Repeated, WATCH, watch_tick);
+        }
+    });
+}
+
+fn watch_tick() {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: a valid out pointer.
+    let known = unsafe { GetCursorPos(&mut pt) } != 0;
+    let mut any = false;
+    for w in all_windows() {
+        if !w.through.get() {
+            continue;
+        }
+        if known && w.visible() && passes(w.under(pt), false) {
+            w.hold_through();
+            any = true;
+        } else {
+            w.pass(false);
+        }
+    }
+    if !any {
+        WATCHER.with(slint::Timer::stop);
+    }
+}
+
+// ----------------------------------------------------- shown and hidden
+
+static ON_SHOWN: OnceLock<fn(&str, bool)> = OnceLock::new();
+
+/// Tells `f` when a page window is shown or hidden, by label, on the UI
+/// thread. Set once at start.
+pub fn on_shown(f: fn(&str, bool)) {
+    let _ = ON_SHOWN.set(f);
+}
+
+/// Runs `f` when the order of the windows on screen may have changed,
+/// while at least one page window is on screen, and not at all while none
+/// is (LIFE-19's "back on top" pass has nothing to do then). On the UI
+/// thread.
+///
+/// Windows takes a window's place on top away when another app comes to
+/// the front, so that is the moment to put it back: `f` runs a moment
+/// after the foreground window changes, and once more `every` later for an
+/// app that settles slowly. It used to run every `every` for as long as
+/// any window was shown, which woke the PC every four seconds all night
+/// under a card nobody was there to see.
+pub fn while_shown(every: Duration, f: impl Fn() + 'static) {
+    KEEP.with(|k| *k.borrow_mut() = Some((every, Rc::new(f))));
+    keeper_sync(0, false);
+}
+
+/// How long after the foreground window changes the first pass runs: the
+/// app coming to the front has taken its place by then, and a burst of
+/// changes (Alt+Tab held down) is one pass.
+const KEEP_SETTLE: Duration = Duration::from_millis(250);
+
+/// The passes that follow one change of the foreground window.
+const KEEP_PASSES: u8 = 2;
+
+/// In place of the hook's handle when Windows gave none: the job runs on a
+/// plain repeating timer then.
+const KEEP_POLLING: isize = -1;
+
+/// After a pass with `left` passes still owed (this one among them): how
+/// many are owed now, and how long until the next, if there is one.
+fn keeper_after(left: u8, every: Duration) -> (u8, Option<Duration>) {
+    let left = left.saturating_sub(1);
+    (left, (left > 0).then_some(every))
+}
+
+type WinEventProc = unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32);
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(
+        first: u32,
+        last: u32,
+        module: isize,
+        callback: WinEventProc,
+        process: u32,
+        thread: u32,
+        flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(hook: isize) -> i32;
+}
+
+/// EVENT_SYSTEM_FOREGROUND: the foreground window changed.
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+
+/// The foreground window changed (the hook's callback: an out-of-context
+/// hook, so this runs on the UI thread, from its message loop).
+unsafe extern "system" fn keeper_foreground(
+    _hook: isize,
+    _event: u32,
+    _hwnd: isize,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    keeper_poke();
+}
+
+/// The order of the windows may have changed: the job runs soon, and once
+/// more after that. A second change before the first pass moves it back.
+fn keeper_poke() {
+    if KEEP.with(|k| k.try_borrow().map(|k| k.is_none()).unwrap_or(true)) {
+        return;
+    }
+    KEEP_LEFT.with(|l| l.set(KEEP_PASSES));
+    KEEPER.with(|t| t.start(slint::TimerMode::SingleShot, KEEP_SETTLE, keeper_pass));
+}
+
+fn keeper_pass() {
+    let job = KEEP.with(|k| k.try_borrow().ok().and_then(|k| k.clone()));
+    let Some((every, f)) = job else {
+        return;
+    };
+    f();
+    let (left, next) = keeper_after(KEEP_LEFT.with(Cell::get), every);
+    KEEP_LEFT.with(|l| l.set(left));
+    if let Some(wait) = next {
+        KEEPER.with(|t| t.start(slint::TimerMode::SingleShot, wait, keeper_pass));
+    }
+}
+
+/// Starts or stops the `while_shown` job. `changing` is a window whose
+/// visibility is about to become `shown` (Windows says so before it does
+/// it); 0 for none. While a window is shown the foreground hook is on, and
+/// a window that has just been shown is one more reason for a pass; with
+/// none shown the hook is off and nothing is left to wake the thread.
+fn keeper_sync(changing: isize, shown: bool) {
+    let any = all_windows().iter().any(|w| {
+        if w.hwnd.get() == changing {
+            shown
+        } else {
+            w.visible()
+        }
+    });
+    if KEEP.with(|k| k.try_borrow().map(|k| k.is_none()).unwrap_or(true)) {
+        return;
+    }
+    let hook = KEEP_HOOK.with(Cell::get);
+    match (any, hook != 0) {
+        (true, false) => {
+            // SAFETY: an out-of-context hook on this thread, which runs a
+            // message loop for as long as the app does; taken off below
+            // when the last window hides. Flags 0x0002: not for this
+            // process's own windows, which never push ours down.
+            let h = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    0,
+                    keeper_foreground,
+                    0,
+                    0,
+                    0x0002,
+                )
+            };
+            if h == 0 {
+                // No hook to be had: the old way, a pass every `every`.
+                let job = KEEP.with(|k| k.try_borrow().ok().and_then(|k| k.clone()));
+                if let Some((every, f)) = job {
+                    KEEP_HOOK.with(|k| k.set(KEEP_POLLING));
+                    KEEPER.with(|t| t.start(slint::TimerMode::Repeated, every, move || f()));
+                }
+                return;
+            }
+            KEEP_HOOK.with(|k| k.set(h));
+            keeper_poke();
+        }
+        (false, true) => {
+            if hook != KEEP_POLLING {
+                // SAFETY: the hook this thread installed.
+                unsafe { UnhookWinEvent(hook) };
+            }
+            KEEP_HOOK.with(|k| k.set(0));
+            KEEP_LEFT.with(|l| l.set(0));
+            KEEPER.with(slint::Timer::stop);
+        }
+        (true, true) if shown && changing != 0 && hook != KEEP_POLLING => keeper_poke(),
+        _ => {}
+    }
+}
+
+fn shown_changed(w: &Win, shown: bool) {
+    keeper_sync(w.hwnd.get(), shown);
+    if let Some(f) = ON_SHOWN.get() {
+        f(&w.label, shown);
+    }
+}
+
+// ---------------------------------------------------------- frame times
+
+/// How long drawing a frame takes, for the smoke run's `frameP95Ms`: a
+/// count per quarter millisecond, kept for the life of the process. Two
+/// clock reads and one add a frame.
+pub mod frames {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    /// Quarter milliseconds up to 40 ms; the last holds everything longer.
+    const SLOTS: usize = 161;
+    const SLOT_US: u128 = 250;
+
+    static COUNTS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    static WORST_US: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn note(took: Duration) {
+        let us = took.as_micros();
+        let slot = ((us / SLOT_US) as usize).min(SLOTS - 1);
+        COUNTS[slot].fetch_add(1, Ordering::Relaxed);
+        WORST_US.fetch_max(us.min(u128::from(u32::MAX)) as u32, Ordering::Relaxed);
+    }
+
+    /// The upper edge, in ms, of the slot that holds the `share` of the
+    /// frames (0.95 for p95); None when there are no frames.
+    pub fn percentile(counts: &[u32], share: f64) -> Option<f64> {
+        let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+        if total == 0 {
+            return None;
+        }
+        let want = ((total as f64) * share).ceil().max(1.0) as u64;
+        let mut seen = 0u64;
+        for (i, &c) in counts.iter().enumerate() {
+            seen += u64::from(c);
+            if seen >= want {
+                return Some((i + 1) as f64 * SLOT_US as f64 / 1000.0);
+            }
+        }
+        None
+    }
+
+    /// Frames drawn so far, their 95th percentile and the slowest, in ms.
+    pub fn stats() -> (u64, Option<f64>, f64) {
+        let counts: Vec<u32> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        let total = counts.iter().map(|&c| u64::from(c)).sum();
+        let worst = f64::from(WORST_US.load(Ordering::Relaxed)) / 1000.0;
+        (total, percentile(&counts, 0.95), worst)
     }
 }
 
@@ -1348,6 +1803,35 @@ pub fn snapshot(hwnd: isize) -> Option<(u32, u32, Vec<u8>)> {
     let (width, height) = (img.width(), img.height());
     let bytes = img.as_bytes().to_vec();
     Some((width, height, bytes))
+}
+
+/// A window's scale: device pixels per logical pixel.
+pub fn scale_of(hwnd: isize) -> f32 {
+    find(hwnd).map_or(1.0, |w| w.scale.get())
+}
+
+/// A window's client area, in device pixels.
+pub fn client_px(hwnd: isize) -> (u32, u32) {
+    let s = client_size(hwnd);
+    (s.width, s.height)
+}
+
+pub fn is_visible(hwnd: isize) -> bool {
+    // SAFETY: IsWindowVisible accepts any value.
+    unsafe { IsWindowVisible(hw(hwnd)) != 0 }
+}
+
+/// Where a window's client area starts on the screen, in device pixels;
+/// None when the window is gone. Safe from any thread.
+pub fn client_origin(hwnd: isize) -> Option<(i32, i32)> {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: IsWindow accepts any value; a valid out pointer.
+    unsafe {
+        if IsWindow(hw(hwnd)) == 0 || ClientToScreen(hw(hwnd), &mut pt) == 0 {
+            return None;
+        }
+    }
+    Some((pt.x, pt.y))
 }
 
 /// Whether this window is drawn with per-pixel alpha.
@@ -1475,6 +1959,64 @@ pub fn run_loop() -> i32 {
 #[cfg(test)]
 mod pixel_tests {
     use super::*;
+    use slint::platform::software_renderer::{PremultipliedRgbaColor, TargetPixel};
+
+    #[test]
+    fn only_a_shadow_under_a_free_pointer_lets_the_mouse_through() {
+        assert!(passes(Under::Shadow, false));
+        // A press that began on the glass keeps the window, wherever the
+        // pointer is dragged.
+        assert!(!passes(Under::Shadow, true));
+        for under in [Under::Outside, Under::Clear, Under::Solid] {
+            assert!(!passes(under, false), "{under:?}");
+        }
+    }
+
+    #[test]
+    fn an_owner_that_wants_the_mouse_through_is_remembered_until_it_says_otherwise() {
+        // The shadow watch cleared the bit under the agents card when the
+        // pointer left the card's shadow, though the card had asked for
+        // click-through: the watch asks this before it clears.
+        let hwnd = 0x7A11_0001;
+        assert!(!owner_through(hwnd));
+        note_through(hwnd, true);
+        assert!(owner_through(hwnd));
+        assert!(!owner_through(hwnd + 1));
+        note_through(hwnd, false);
+        assert!(!owner_through(hwnd));
+    }
+
+    #[test]
+    fn a_change_of_foreground_window_is_two_passes_and_then_rest() {
+        // The "back on top" pass ran every four seconds for as long as a
+        // window was shown. It runs after a change of foreground window
+        // now: once when the change has settled, once more `every` later,
+        // and then not again until the next change.
+        let every = Duration::from_secs(4);
+        assert!(KEEP_SETTLE < every);
+        let (left, next) = keeper_after(KEEP_PASSES, every);
+        assert_eq!((left, next), (1, Some(every)));
+        let (left, next) = keeper_after(left, every);
+        assert_eq!((left, next), (0, None));
+        // A pass with nothing owed (the timer of a job that was stopped)
+        // asks for nothing more.
+        assert_eq!(keeper_after(0, every), (0, None));
+    }
+
+    #[test]
+    fn the_frame_percentile_is_the_slot_most_frames_fit_under() {
+        assert_eq!(frames::percentile(&[0; 8], 0.95), None);
+        // Nineteen quick frames and one slow one: p95 is still quick.
+        let mut counts = [0u32; 8];
+        counts[1] = 19;
+        counts[6] = 1;
+        assert_eq!(frames::percentile(&counts, 0.95), Some(0.5));
+        assert_eq!(frames::percentile(&counts, 1.0), Some(1.75));
+        // One frame is its own percentile.
+        counts = [0; 8];
+        counts[3] = 1;
+        assert_eq!(frames::percentile(&counts, 0.95), Some(1.0));
+    }
 
     #[test]
     fn bgra_blends_premultiplied() {
@@ -1497,5 +2039,29 @@ mod pixel_tests {
         let mut r = Bgra::from_rgb(200, 100, 50);
         r.blend(PremultipliedRgbaColor::default());
         assert_eq!(r, Bgra::from_rgb(200, 100, 50));
+    }
+
+    #[test]
+    fn the_shifted_blend_is_the_divided_one() {
+        // The blend without a division gives what the division gave, for
+        // every destination byte and every alpha.
+        for alpha in 0..=255u8 {
+            for dst in 0..=255u32 {
+                let keep = u32::from(255 - alpha);
+                let want = ((dst * keep + 127) / 255 + u32::from(alpha)).min(255);
+                let mut p = Bgra(dst << 24 | dst << 16 | dst << 8 | dst);
+                p.blend(PremultipliedRgbaColor {
+                    red: alpha,
+                    green: alpha,
+                    blue: alpha,
+                    alpha,
+                });
+                assert_eq!(
+                    p,
+                    Bgra(want << 24 | want << 16 | want << 8 | want),
+                    "{dst} {alpha}"
+                );
+            }
+        }
     }
 }

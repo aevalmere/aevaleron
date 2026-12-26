@@ -58,6 +58,50 @@ extern "system" {
     fn GetConsoleWindow() -> isize;
     fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
     fn GetTickCount() -> u32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *const c_void,
+        disposition: u32,
+        flags: u32,
+        template: isize,
+    ) -> isize;
+    fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
+    fn SetNamedPipeHandleState(
+        pipe: isize,
+        mode: *const u32,
+        max_count: *const u32,
+        timeout: *const u32,
+    ) -> i32;
+    fn ReadFile(
+        file: isize,
+        buf: *mut u8,
+        len: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn WriteFile(
+        file: isize,
+        buf: *const u8,
+        len: u32,
+        written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn GetLastError() -> u32;
+    fn GetStdHandle(which: u32) -> isize;
+}
+
+#[link(name = "version")]
+extern "system" {
+    fn GetFileVersionInfoSizeW(file: *const u16, handle: *mut u32) -> u32;
+    fn GetFileVersionInfoW(file: *const u16, handle: u32, len: u32, data: *mut c_void) -> i32;
+    fn VerQueryValueW(
+        block: *const c_void,
+        sub: *const u16,
+        buffer: *mut *mut c_void,
+        len: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -79,6 +123,8 @@ extern "system" {
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn SwitchToThisWindow(hwnd: isize, alt_tab: i32);
     fn GetLastInputInfo(info: *mut LastInput) -> i32;
+    fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> isize;
+    fn CloseDesktop(desktop: isize) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -96,17 +142,14 @@ extern "system" {
     fn PlaySoundW(sound: *const u8, module: isize, flags: u32) -> i32;
 }
 
-const DONE_WAV: &[u8] = include_bytes!("../../assets/sounds/done.wav");
-const NEEDS_YOU_WAV: &[u8] = include_bytes!("../../assets/sounds/needs-you.wav");
 /// SND_ASYNC, SND_NODEFAULT and SND_MEMORY.
 const SND_FLAGS: u32 = 0x1 | 0x2 | 0x4;
 
-/// The soft chime that comes with a card: one for "finished", one for
-/// "needs you". Returns at once.
-pub fn chime(needs_you: bool) {
-    let wav = if needs_you { NEEDS_YOU_WAV } else { DONE_WAV };
-    // SAFETY: the sound is a whole WAV file in static memory, which an
-    // asynchronous play needs it to be.
+/// Plays a whole WAV file held in memory and returns at once. A sound
+/// still playing from an earlier call is cut off by this one.
+pub fn play_wav(wav: &'static [u8]) {
+    // SAFETY: the sound is a whole WAV file in memory that is never freed,
+    // which an asynchronous play needs it to be.
     unsafe {
         PlaySoundW(wav.as_ptr(), 0, SND_FLAGS);
     }
@@ -593,6 +636,23 @@ pub fn idle_ms() -> u64 {
     }
 }
 
+/// Whether nobody can see or click this app's windows: the session is
+/// locked, or Windows is showing its own secure screen (the sign-in screen
+/// or an administrator prompt). The desktop that takes input cannot be
+/// opened from this one then.
+pub fn locked() -> bool {
+    const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+    // SAFETY: no pointers; a handle that opened is closed at once.
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
+        if desktop == 0 {
+            return true;
+        }
+        CloseDesktop(desktop);
+        false
+    }
+}
+
 /// Whether Windows says not to interrupt: a presentation, or a full-screen
 /// app or game.
 pub fn do_not_disturb() -> bool {
@@ -601,6 +661,423 @@ pub fn do_not_disturb() -> bool {
     let hr = unsafe { SHQueryUserNotificationState(&mut state) };
     // QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE.
     hr == 0 && matches!(state, 2..=4)
+}
+
+// ------------------------------------------------------------ running apps
+
+/// Every running process: its pid and its exe's file name ("Blender.exe").
+pub fn processes() -> Vec<(u32, String)> {
+    let (_, name) = snapshot();
+    let mut list: Vec<(u32, String)> = name.into_iter().collect();
+    list.sort_unstable();
+    list
+}
+
+/// The processes that have a window you can see.
+pub fn windowed_pids() -> HashSet<u32> {
+    visible_windows().into_keys().collect()
+}
+
+/// The name an exe states for itself in its version details ("Blender"),
+/// when it has one. Reads the file, so it is not for the UI thread.
+pub fn description(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let file = wide(path);
+    let mut ignored = 0u32;
+    // SAFETY: `file` is NUL-terminated; the block is as long as the size
+    // the API asked for, and every pointer read from it is checked against
+    // the length the API reports.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file.as_ptr(), &mut ignored);
+        if size == 0 || size > (4 << 20) {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        if GetFileVersionInfoW(file.as_ptr(), 0, size, block.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let query = |sub: &str| -> Option<(*const u16, usize)> {
+            let sub = wide(sub);
+            let mut at: *mut c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            let ok = VerQueryValueW(block.as_ptr().cast(), sub.as_ptr(), &mut at, &mut len);
+            (ok != 0 && !at.is_null() && len > 0).then_some((at as *const u16, len as usize))
+        };
+        // The languages the details come in: pairs of language and code
+        // page, then US English as most files have it.
+        let mut langs: Vec<(u16, u16)> = Vec::new();
+        if let Some((at, bytes)) = query("\\VarFileInfo\\Translation") {
+            let pairs = std::slice::from_raw_parts(at, bytes / 2);
+            langs.extend(pairs.chunks_exact(2).map(|p| (p[0], p[1])));
+        }
+        langs.push((0x0409, 0x04b0));
+        for (lang, page) in langs {
+            let sub = format!("\\StringFileInfo\\{lang:04x}{page:04x}\\FileDescription");
+            if let Some((at, chars)) = query(&sub) {
+                let text = from_wide(std::slice::from_raw_parts(at, chars));
+                let text = text.trim();
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------- the command pipe
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const OPEN_EXISTING: u32 = 3;
+const PIPE_READMODE_MESSAGE: u32 = 2;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PIPE_BUSY: u32 = 231;
+const ERROR_MORE_DATA: u32 = 234;
+/// The longest answer a command gets.
+const MAX_REPLY: usize = 1 << 20;
+
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+/// Why a command got no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeError {
+    /// Nobody serves the pipe: the app is not running.
+    Absent,
+    /// The pipe is there, but no answer came in time.
+    Silent,
+    /// The pipe is there and Windows will not let this process open it:
+    /// the app runs with more rights than the agent (as administrator).
+    Refused,
+    /// The pipe is there but was made by another account on this PC, not
+    /// by this person's Aevaleron: nothing is sent to it.
+    NotOurs,
+}
+
+// ---------------------------------------------------------- whose pipe
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+    fn GetTokenInformation(
+        token: isize,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+    fn GetSecurityInfo(
+        handle: isize,
+        kind: u32,
+        info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn LocalFree(memory: isize) -> isize;
+}
+
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER: u32 = 1;
+const SE_KERNEL_OBJECT: u32 = 6;
+const OWNER_SECURITY_INFORMATION: u32 = 1;
+/// The built-in Administrators group and the system account: what owns a
+/// pipe made by this person's Aevaleron when it runs as administrator.
+const ADMINS: &str = "S-1-5-32-544";
+const SYSTEM: &str = "S-1-5-18";
+
+/// A SID as text ("S-1-5-21-..."). None for a null or broken one.
+fn sid_text(sid: *const c_void) -> Option<String> {
+    if sid.is_null() {
+        return None;
+    }
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` is a SID Windows handed out and still owns; `text`
+    // receives a buffer that is freed below.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
+            return None;
+        }
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text as isize);
+        Some(out)
+    }
+}
+
+/// The SID of the Windows account this process runs as, read once.
+pub fn own_sid() -> Option<&'static str> {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(|| {
+        let mut token = 0isize;
+        // SAFETY: the pseudo handle of this process and an out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let token = Handle(token);
+        // A TOKEN_USER is a pointer to the SID, then its flags, then the
+        // SID itself; u64s keep the buffer aligned for the pointer.
+        let mut buf = [0u64; 16];
+        let mut needed = 0u32;
+        let size = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: a buffer of `size` bytes and an out length.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TOKEN_USER,
+                buf.as_mut_ptr().cast(),
+                size,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: Windows filled the buffer with a TOKEN_USER, whose first
+        // field is the pointer to the SID inside the same buffer.
+        let sid = unsafe { *(buf.as_ptr() as *const *const c_void) };
+        sid_text(sid)
+    })
+    .as_deref()
+}
+
+/// Who may open the app's two pipes, for `CreateNamedPipe`: this Windows
+/// account, the system and administrators, and nobody else on the PC. The
+/// label lets an agent that runs with ordinary rights reach an app that
+/// was started as administrator, which the default would refuse.
+pub struct PipeSecurity {
+    descriptor: *mut c_void,
+    attributes: SecurityAttributes,
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    len: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
+}
+
+impl PipeSecurity {
+    /// None when the account cannot be read; the pipe is then made with
+    /// Windows' defaults.
+    pub fn new() -> Option<PipeSecurity> {
+        let sid = own_sid()?;
+        let rule = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)");
+        let rule = wide(&rule);
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated rule; the descriptor is freed on drop.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                rule.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || descriptor.is_null() {
+            return None;
+        }
+        Some(PipeSecurity {
+            descriptor,
+            attributes: SecurityAttributes {
+                len: std::mem::size_of::<SecurityAttributes>() as u32,
+                descriptor,
+                inherit: 0,
+            },
+        })
+    }
+
+    /// The SECURITY_ATTRIBUTES to hand to the call that makes the pipe.
+    /// Good for as long as this value lives.
+    pub fn as_ptr(&mut self) -> *mut c_void {
+        (&mut self.attributes as *mut SecurityAttributes).cast()
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor Windows allocated in `new`, freed once.
+        unsafe {
+            LocalFree(self.descriptor as isize);
+        }
+    }
+}
+
+/// Whether the pipe behind `handle` was made by this Windows account (or,
+/// for an app started as administrator, by the administrators group or
+/// the system). A pipe another account made under the app's name gets
+/// nothing. When the owner cannot be read the pipe is taken as ours: the
+/// check must never cost a hook that would have worked.
+pub fn pipe_is_ours(handle: isize) -> bool {
+    let Some(me) = own_sid() else {
+        return true;
+    };
+    let mut owner: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: an open handle and out pointers; the descriptor that holds
+    // the owner is freed below.
+    let failed = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if failed != 0 {
+        return true;
+    }
+    let who = sid_text(owner);
+    // SAFETY: allocated by GetSecurityInfo above.
+    unsafe {
+        LocalFree(descriptor as isize);
+    }
+    who.is_none_or(|who| who == me || who == ADMINS || who == SYSTEM)
+}
+
+/// The client end of a message pipe: one message out, one back.
+pub struct Pipe(Handle);
+
+impl Pipe {
+    /// Opens the pipe `name`. While every instance is taken by another
+    /// client it waits, `wait_ms` at most.
+    pub fn open(name: &str, wait_ms: u32) -> Result<Pipe, PipeError> {
+        let path = wide(name);
+        let started = std::time::Instant::now();
+        loop {
+            // SAFETY: a NUL-terminated name and plain flags; the handle is
+            // closed when the `Pipe` drops.
+            let h = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if h != 0 && h != -1 {
+                let pipe = Pipe(Handle(h));
+                if !pipe_is_ours(h) {
+                    return Err(PipeError::NotOurs);
+                }
+                let mode = PIPE_READMODE_MESSAGE;
+                // SAFETY: a valid handle and a pointer to the mode. A pipe
+                // that refuses message reads still answers in bytes.
+                unsafe {
+                    SetNamedPipeHandleState(h, &mode, std::ptr::null(), std::ptr::null());
+                }
+                return Ok(pipe);
+            }
+            // SAFETY: no arguments; read right after the failed call.
+            let why = unsafe { GetLastError() };
+            if why == ERROR_FILE_NOT_FOUND {
+                return Err(PipeError::Absent);
+            }
+            if why == ERROR_ACCESS_DENIED {
+                return Err(PipeError::Refused);
+            }
+            let spent = started.elapsed().as_millis() as u64;
+            if why != ERROR_PIPE_BUSY || spent >= u64::from(wait_ms) {
+                return Err(PipeError::Silent);
+            }
+            // SAFETY: a NUL-terminated name. Returns when an instance is
+            // free or the time is up; the open is tried again either way.
+            unsafe {
+                WaitNamedPipeW(path.as_ptr(), wait_ms - spent as u32);
+            }
+        }
+    }
+
+    /// Sends `request` as one message and reads the one that comes back.
+    /// Blocks until the other end answers or hangs up.
+    pub fn ask(&self, request: &[u8]) -> Option<Vec<u8>> {
+        let mut done = 0u32;
+        // SAFETY: the buffer is `len` bytes long and `done` is a valid out
+        // pointer; the handle is open.
+        let sent = unsafe {
+            WriteFile(
+                self.0 .0,
+                request.as_ptr(),
+                request.len() as u32,
+                &mut done,
+                std::ptr::null_mut(),
+            )
+        };
+        if sent == 0 || done as usize != request.len() {
+            return None;
+        }
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let mut got = 0u32;
+            // SAFETY: as above, for a read into `chunk`.
+            let ok = unsafe {
+                ReadFile(
+                    self.0 .0,
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: no arguments; read right after the call.
+            let more = ok == 0 && unsafe { GetLastError() } == ERROR_MORE_DATA;
+            reply.extend_from_slice(&chunk[..got as usize]);
+            if ok != 0 {
+                // The whole message has been read.
+                return Some(reply);
+            }
+            if !more || reply.len() > MAX_REPLY {
+                // The other end hung up: what came is the answer, if any.
+                return (!reply.is_empty()).then_some(reply);
+            }
+        }
+    }
+}
+
+/// Whether this process has somewhere to print: an agent's shell hands
+/// down a pipe, while a start from Explorer hands down nothing.
+pub fn has_output(error: bool) -> bool {
+    // STD_OUTPUT_HANDLE is -11, STD_ERROR_HANDLE -12.
+    let which = if error { -12i32 } else { -11i32 } as u32;
+    // SAFETY: a query.
+    let h = unsafe { GetStdHandle(which) };
+    h != 0 && h != -1
+}
+
+/// Joins the console of the program that started this one, so a command
+/// typed by hand in a terminal can print its answer there. False when
+/// there is none.
+pub fn attach_parent_console() -> bool {
+    // SAFETY: no pointers; fails harmlessly when there is no console or
+    // this process already has one.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
 }
 
 /// The 8.3 short form of `path`, when the volume keeps short names.
@@ -681,6 +1158,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_nobody_serves_is_absent() {
+        let name = format!(r"\\.\pipe\aevaleron.test.nobody.{}", own_pid());
+        assert_eq!(Pipe::open(&name, 50).err(), Some(PipeError::Absent));
+    }
+
+    #[test]
+    fn this_process_is_listed_and_describes_itself_or_not() {
+        let me = own_pid();
+        let list = processes();
+        assert!(list.iter().any(|(pid, _)| *pid == me));
+        assert!(list.iter().all(|(_, name)| !name.contains('\\')));
+        // A test binary has no version details; a missing file has none.
+        let _ = description(&image_path(me));
+        assert_eq!(description(""), None);
+        assert_eq!(description(r"C:\no\such\file.exe"), None);
+        // Windows' own shell states its name.
+        let explorer = std::env::var("WINDIR")
+            .map(|w| format!(r"{w}\explorer.exe"))
+            .unwrap_or_default();
+        if std::path::Path::new(&explorer).is_file() {
+            assert!(description(&explorer).is_some_and(|d| !d.is_empty()));
+        }
+        let _ = windowed_pids();
+    }
+
+    #[test]
     fn this_process_is_alive_and_has_a_start() {
         let me = own_pid();
         let start = start_time(me);
@@ -692,5 +1195,37 @@ mod tests {
         );
         assert!(image_path(me).to_lowercase().ends_with(".exe"));
         assert!(!is_window(0));
+    }
+
+    #[test]
+    fn a_pipe_this_account_made_is_ours_and_only_ours_to_open() {
+        // The account reads as a SID, and the rule for the pipes builds.
+        let me = own_sid().expect("this account's SID");
+        assert!(me.starts_with("S-1-"), "{me}");
+        assert!(PipeSecurity::new().is_some());
+        // A pipe made through the app's own call is found to be ours by
+        // the client, and answers as before.
+        let name = format!(r"\\.\pipe\aeval-test-native-owner-{}", std::process::id());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut server = crate::agents::cmd::open(&name, true).unwrap();
+            let client = {
+                let name = name.clone();
+                tokio::task::spawn_blocking(move || {
+                    let pipe = Pipe::open(&name, 2_000).expect("our own pipe opens");
+                    pipe.ask(b"ping")
+                })
+            };
+            server.connect().await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping");
+            server.write_all(b"pong").await.unwrap();
+            assert_eq!(client.await.unwrap().as_deref(), Some(&b"pong"[..]));
+        });
     }
 }

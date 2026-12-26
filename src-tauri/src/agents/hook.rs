@@ -46,15 +46,17 @@ pub fn run_if_asked() -> bool {
     let Some((agent, event)) = hook_args(&args) else {
         return false;
     };
-    let _ = std::panic::catch_unwind(|| forward(&agent, &event));
+    // The answer first: Cursor holds the prompt until it has it, and
+    // nothing below may keep it waiting.
     reply(&agent);
+    let _ = std::panic::catch_unwind(|| forward(&agent, &event));
     true
 }
 
 fn forward(agent: &str, event: &str) {
     // App not running: return at once instead of waiting on a pipe nobody
     // serves.
-    let Some(mut pipe) = open_pipe() else {
+    let Some(pipe) = open_pipe() else {
         return;
     };
     let raw = read_stdin(Duration::from_secs(2));
@@ -68,8 +70,25 @@ fn forward(agent: &str, event: &str) {
     let found = native::from_hook_process(&project, agent);
     let started = native::start_time(native::own_pid());
     let text = envelope(agent, event, &pwd, &found, started, &raw);
-    let _ = pipe.write_all(text.as_bytes());
-    let _ = pipe.flush();
+    send(pipe, text, SEND_WAIT);
+}
+
+/// How long the app gets to take a hook's message. It normally takes it
+/// at once; an app that is hung or suspended never does.
+const SEND_WAIT: Duration = Duration::from_secs(1);
+
+/// Writes `text` to `pipe`, waiting `limit` at most. Windows accepts the
+/// connection even when the app behind it has stopped reading, and a
+/// message longer than the pipe's buffer then blocks for good. So the
+/// write runs on a thread that is left behind when the time is up: the
+/// process exits, which ends it. True when the message went.
+fn send<W: Write + Send + 'static>(mut pipe: W, text: String, limit: Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let sent = pipe.write_all(text.as_bytes()).and_then(|()| pipe.flush());
+        let _ = tx.send(sent.is_ok());
+    });
+    rx.recv_timeout(limit).unwrap_or(false)
 }
 
 /// ERROR_PIPE_BUSY: the app is taking another hook's call this instant.
@@ -80,7 +99,13 @@ const PIPE_BUSY: i32 = 231;
 fn open_pipe() -> Option<std::fs::File> {
     for _ in 0..10 {
         match std::fs::OpenOptions::new().write(true).open(pipe_name()) {
-            Ok(pipe) => return Some(pipe),
+            // A pipe another account on this PC made under the app's name
+            // gets nothing: the payload names folders and holds the
+            // agent's last words.
+            Ok(pipe) => {
+                use std::os::windows::io::AsRawHandle;
+                return native::pipe_is_ours(pipe.as_raw_handle() as isize).then_some(pipe);
+            }
             Err(e) if e.raw_os_error() == Some(PIPE_BUSY) => {
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -156,6 +181,30 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_hung_app_never_holds_the_hook() {
+        /// A pipe whose other end has stopped reading.
+        struct Stuck;
+        impl Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_secs(30));
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let started = std::time::Instant::now();
+        assert!(!send(
+            Stuck,
+            "x".repeat(1 << 20),
+            Duration::from_millis(100)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // A pipe that takes the message: it went.
+        assert!(send(Vec::new(), "hello".into(), Duration::from_secs(5)));
     }
 
     #[test]

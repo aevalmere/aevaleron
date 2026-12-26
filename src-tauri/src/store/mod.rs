@@ -435,7 +435,7 @@ pub fn try_get() -> Option<&'static Store> {
 
 impl Store {
     /// Reads `aevaleron.json`, merges defaults over it, runs the migrations
-    /// and writes the result back.
+    /// and writes the result back when it differs from the file.
     pub fn open(user_data: &Path) -> Store {
         let crypt = OsCrypt::load_or_create(user_data);
         Self::open_with(user_data, crypt)
@@ -463,6 +463,9 @@ impl Store {
         // once; "every" was always a choice and stays.
         let pre_auto = !file.contains_key("permissionDefault")
             && file.get("agentPermission").and_then(Value::as_str) == Some("risky");
+        // What the file held, to tell afterwards whether opening changed
+        // anything. Only a file that was read whole counts.
+        let on_disk = disk_good.then(|| file.clone());
         // Object.assign({}, defaults, file): defaults' order, file values.
         let mut data = defaults();
         if was_solid {
@@ -487,7 +490,15 @@ impl Store {
             disk_good: AtomicBool::new(disk_good),
         };
         store.migrate();
-        store.save();
+        // The write is durable and slow on purpose (a .bak copy, an fsync,
+        // a write-through rename), and it sat in front of the tray icon on
+        // every launch. It is only needed when opening changed something:
+        // a first run, a new default, a migration, a file put back from
+        // its backup. Most launches change nothing.
+        let unchanged = on_disk.is_some_and(|file| *store.data.lock() == file);
+        if !unchanged {
+            store.save();
+        }
         store
     }
 
@@ -582,7 +593,12 @@ impl Store {
         }
         // Missing reads as NaN, which is never below anything: ask the
         // other way round so a profile without the key migrates.
-        if !(js_number(self.raw("barChordVersion").as_ref()) >= BAR_CHORD_VERSION as f64) {
+        // The negation is the point (NaN must migrate), so the lint that
+        // asks for partial_cmp is off for this one line.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        let chord_behind =
+            !(js_number(self.raw("barChordVersion").as_ref()) >= BAR_CHORD_VERSION as f64);
+        if chord_behind {
             let mut d = self.data.lock();
             if let Some(Value::Object(sc)) = d.get_mut("shortcuts") {
                 if sc.get("captureQuery").and_then(Value::as_str) == Some(OLD_BAR_CHORD) {
@@ -1274,6 +1290,40 @@ mod tests {
         // electron-store writes tabs.
         let text = fs::read_to_string(dir.join("aevaleron.json")).unwrap();
         assert!(text.contains("\n\t\"apiKeyEncrypted\": \"\""));
+    }
+
+    /// Opening a profile that needs nothing changed writes nothing: no
+    /// backup copy is made, and the file is not touched. A file that is
+    /// behind (a setting this build added) is brought up to date once.
+    #[test]
+    fn opening_writes_only_when_something_changed() {
+        let dir = temp("open-unchanged");
+        drop(open(&dir));
+        let first = text(&dir, "aevaleron.json");
+        // The first save had no good file to copy.
+        assert!(!dir.join("aevaleron.json.bak").exists());
+        drop(open(&dir));
+        assert!(
+            !dir.join("aevaleron.json.bak").exists(),
+            "the second open saved"
+        );
+        assert_eq!(text(&dir, "aevaleron.json"), first);
+
+        // The same profile from before a setting existed: opening adds it.
+        let mut older = file(&dir);
+        older.shift_remove("outputWidth");
+        let bytes = serialize(&older).unwrap();
+        fs::write(dir.join("aevaleron.json"), bytes).unwrap();
+        let s = open(&dir);
+        assert!(dir.join("aevaleron.json.bak").exists());
+        assert_eq!(file(&dir)["outputWidth"], 420);
+        // And a change after an unsaved open still lands.
+        drop(s);
+        fs::remove_file(dir.join("aevaleron.json.bak")).unwrap();
+        let s = open(&dir);
+        assert!(!dir.join("aevaleron.json.bak").exists());
+        s.mark_first_request_sent();
+        assert_eq!(file(&dir)["hasSentFirstRequest"], true);
     }
 
     /// A fresh profile saves, and a set lands on disk at once even while a

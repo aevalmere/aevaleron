@@ -9,12 +9,10 @@
 //!   resize grab would fall through to the app underneath), and
 //!   WM_GETMINMAXINFO from size limits kept here, so limits and bounds
 //!   changes never race through the event loop.
-//! - Click-through with forwarding: WS_EX_TRANSPARENT and WS_EX_LAYERED set
-//!   here, not through Tauri's `set_ignore_cursor_events` (which has no
-//!   `forward`, and hides a window shown with `show_inactive`, below). A
-//!   60 Hz cursor poll runs while any window is click-through and hands the
-//!   page the `mousemove` / `mouseleave` it used to get. It sleeps at
-//!   10 Hz when nothing is click-through.
+//! - Click-through: WS_EX_TRANSPARENT and WS_EX_LAYERED set here, not
+//!   through Tauri's `set_ignore_cursor_events` (which hides a window shown
+//!   with `show_inactive`, below). A native page reads the pointer itself,
+//!   so nothing is forwarded and no poll runs.
 //!
 //! Never SetLayeredWindowAttributes or opacity (WIN-15).
 
@@ -22,7 +20,6 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -156,6 +153,7 @@ pub fn forget_hwnd(hwnd: isize) {
     metas().lock().remove(&hwnd);
     no_activate().lock().remove(&hwnd);
     ignoring().lock().remove(&hwnd);
+    unhidden().lock().remove(&hwnd);
     {
         let mut c = clicks().lock();
         for label in gone {
@@ -269,6 +267,9 @@ fn apply_ignore(hwnd: isize, ignore: bool) {
     } else {
         ignoring().lock().remove(&hwnd);
     }
+    // The shell's shadow watch moves the same bit: it must know this
+    // window's is ours while we want it.
+    crate::shell::platform::note_through(hwnd, ignore);
     let s = ex_style(hwnd);
     let want = click_style(s as u32, ignore) as isize;
     if want != s {
@@ -312,15 +313,42 @@ pub fn win_build() -> u32 {
     })
 }
 
+/// Windows that Windows refused to hide from capture. A grab of the
+/// screen under one of them would hold the window itself, so its glass
+/// stays paper (backdrop.rs).
+fn unhidden() -> &'static Mutex<HashSet<isize>> {
+    static U: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    U.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Remembers whether hiding `hwnd` from capture worked (`protect` does
+/// this itself; a window hidden another way, such as the voice pill
+/// through `capture::exclude_window`, says so here).
+pub fn note_hidden(hwnd: isize, ok: bool) {
+    if ok {
+        unhidden().lock().remove(&hwnd);
+    } else {
+        unhidden().lock().insert(hwnd);
+    }
+}
+
+/// Whether the last try to hide this window from capture failed.
+pub fn shows_in_capture(hwnd: isize) -> bool {
+    unhidden().lock().contains(&hwnd)
+}
+
 /// WIN-02, re-applied on every show (Windows can drop it while hidden).
-pub fn protect(hwnd: isize) {
+/// False when Windows refused; where the build cannot hide a window at
+/// all, nothing is tried and the answer is true (the glass tier knows
+/// about that case by itself).
+pub fn protect(hwnd: isize) -> bool {
     if !can_hide_from_capture() || std::env::var_os("AEVAL_NO_PROTECT").is_some() {
-        return;
+        return true;
     }
     // SAFETY: a live window owned by this process.
-    unsafe {
-        SetWindowDisplayAffinity(h(hwnd), WDA_EXCLUDEFROMCAPTURE);
-    }
+    let ok = unsafe { SetWindowDisplayAffinity(h(hwnd), WDA_EXCLUDEFROMCAPTURE) } != 0;
+    note_hidden(hwnd, ok);
+    ok
 }
 
 /// WIN-01: topmost again (Windows drops it after focus changes).
@@ -603,11 +631,15 @@ fn fit_to_sheet(hwnd: isize) {
     let s = scale_of(hwnd);
     let win = rect_px(hwnd);
     let fitted = sheet_window(win, m.margin * s, m.sheet, s);
-    if is_maximized(hwnd) || (fitted.height - win.height).abs() < 1.0 {
+    if is_maximized(hwnd) {
         return;
     }
+    // Also when the window already is the sheet: a glide still running
+    // would fight the drag, and the height is the person's from here on.
     super::motion::stop(hwnd);
-    set_rect_px(hwnd, fitted);
+    if (fitted.height - win.height).abs() >= 1.0 {
+        set_rect_px(hwnd, fitted);
+    }
     if let (Some(app), Some(label)) = (APP.get(), label_of(hwnd)) {
         super::outputs::on_resize_start(app, &label, height);
     }
@@ -642,9 +674,12 @@ unsafe fn on_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 return Some(code as LRESULT);
             }
             let m = meta(key);
-            if m.margin > 0.0 {
+            if m.margin > 0.0 && !crate::shell::platform::owns(key) {
                 // The rest of a margined window is client area: the default
                 // border hit-test would make the invisible outer edge resize.
+                // One of the shell's own windows is left to the shell, which
+                // gives the same answer and also lets a click on a glass
+                // plate's shadow through.
                 return Some(1);
             }
         }
@@ -703,8 +738,6 @@ unsafe fn on_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
 struct Click {
     requested: bool,
     effective: bool,
-    inside: bool,
-    last: (i32, i32),
 }
 
 fn clicks() -> &'static Mutex<HashMap<String, Click>> {
@@ -746,86 +779,16 @@ pub(super) fn mouse_down() -> bool {
     (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } as u16 & 0x8000) != 0
 }
 
-/// The poll runs at 60 Hz while the pointer is within this many DIPs of a
-/// click-through window, else at 4 Hz (B-091).
-const NEAR: f64 = 64.0;
-
 /// Whether (x, y) is within `pad` of `r`.
 pub fn near(r: Rect, x: f64, y: f64, pad: f64) -> bool {
     x >= r.x - pad && x <= r.x + r.width + pad && y >= r.y - pad && y <= r.y + r.height + pad
 }
 
-/// What the poll may apply to `label` now: the new value when the window
-/// still asks for click-through and the value changes, else None. The poll
-/// works from a snapshot; a `set_click_through(false)` since then wins.
-fn poll_apply(map: &mut HashMap<String, Click>, label: &str, effective: bool) -> Option<bool> {
-    let c = map.get_mut(label)?;
-    if !c.requested || c.effective == effective {
-        return None;
-    }
-    c.effective = effective;
-    Some(effective)
-}
-
-/// Starts the forwarding poll (once, at boot).
-pub fn start_poll(app: &AppHandle) {
-    let app = app.clone();
-    std::thread::spawn(move || loop {
-        let any = clicks().lock().values().any(|c| c.requested);
-        let close = any && poll_once(&app);
-        std::thread::sleep(Duration::from_millis(if close { 16 } else { 250 }));
-    });
-}
-
-/// One look at the pointer. Returns whether it is near a click-through
-/// window, so the next look comes soon.
-fn poll_once(app: &AppHandle) -> bool {
-    let mut close = false;
-    let (cx, cy) = super::screen::cursor_px();
-    let down = mouse_down();
-    let snapshot: Vec<(String, Click)> = clicks()
-        .lock()
-        .iter()
-        .filter(|(_, c)| c.requested)
-        .map(|(l, c)| (l.clone(), *c))
-        .collect();
-    for (label, mut c) in snapshot {
-        let Some(hwnd) = hwnd_for(&label) else {
-            continue;
-        };
-        if !is_visible(hwnd) {
-            continue;
-        }
-        let r = rect_px(hwnd);
-        let inside = r.contains(cx, cy);
-        let s = scale_of(hwnd);
-        close |= near(r, cx, cy, NEAR * s);
-        if !down {
-            let effective = band_hit(hwnd, cx, cy).is_none();
-            if effective != c.effective {
-                c.effective = effective;
-                // Applied on the main thread after a fresh look at the
-                // request, so a stale snapshot never turns it back on.
-                let l = label.clone();
-                let _ = app.run_on_main_thread(move || {
-                    let apply = poll_apply(&mut clicks().lock(), &l, effective);
-                    if let (Some(v), Some(hw)) = (apply, hwnd_for(&l)) {
-                        apply_ignore(hw, v);
-                    }
-                });
-            }
-        }
-        // A native page reads the pointer itself; nothing is forwarded.
-        if c.effective {
-            c.last = (cx as i32, cy as i32);
-        }
-        c.inside = inside;
-        if let Some(slot) = clicks().lock().get_mut(&label) {
-            slot.inside = c.inside;
-            slot.last = c.last;
-        }
-    }
-    close
+/// Whether a point of the screen (px) is on one of the window's resize
+/// bands. The shell asks before it lets a click on a glass shadow through
+/// (shell/platform.rs): the bands lie in that shadow.
+pub fn on_resize_band(hwnd: isize, x: i32, y: i32) -> bool {
+    band_hit(hwnd, f64::from(x), f64::from(y)).is_some()
 }
 
 #[cfg(test)]
@@ -919,26 +882,25 @@ mod tests {
     }
 
     #[test]
-    fn stale_snapshot_does_not_reapply_ignore() {
-        let mut map: HashMap<String, Click> = HashMap::new();
-        let on = Click {
-            requested: true,
-            ..Click::default()
-        };
-        map.insert("overlay".into(), on);
-        // The poll's snapshot said click-through; it was turned off since.
-        map.get_mut("overlay").unwrap().requested = false;
-        assert_eq!(poll_apply(&mut map, "overlay", true), None);
-        assert!(!map["overlay"].effective);
-        // Still asked for: the change applies, once.
-        map.get_mut("overlay").unwrap().requested = true;
-        assert_eq!(poll_apply(&mut map, "overlay", true), Some(true));
-        assert_eq!(poll_apply(&mut map, "overlay", true), None);
-        assert_eq!(poll_apply(&mut map, "gone", true), None);
+    fn a_window_windows_would_not_hide_is_remembered_until_it_is_hidden() {
+        // The result of SetWindowDisplayAffinity used to be dropped, so a
+        // window that stayed visible to capture was grabbed into its own
+        // glass.
+        let hwnd = 0x7A11_0002;
+        assert!(!shows_in_capture(hwnd));
+        note_hidden(hwnd, false);
+        assert!(shows_in_capture(hwnd));
+        // The next show hides it: live glass again.
+        note_hidden(hwnd, true);
+        assert!(!shows_in_capture(hwnd));
+        // And a window that went leaves nothing behind.
+        note_hidden(hwnd, false);
+        forget_hwnd(hwnd);
+        assert!(!shows_in_capture(hwnd));
     }
 
     #[test]
-    fn poll_is_fast_only_near_a_window() {
+    fn near_is_within_the_pad_of_a_rect() {
         let r = Rect::new(100.0, 100.0, 400.0, 200.0);
         assert!(near(r, 300.0, 200.0, 64.0));
         assert!(near(r, 40.0, 100.0, 64.0));

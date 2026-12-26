@@ -5,18 +5,28 @@
 //! rows (`OutRow`, ui/output.slint) built from the items below and diffed
 //! into the model row by row, so a row that did not change keeps its
 //! component, its selection and its scroll; rebuilds are throttled to one
-//! every 33 ms while an answer streams. Markdown comes from `markdown.rs`.
+//! every 33 ms while an answer streams. Markdown comes from `markdown.rs`:
+//! prose rows carry their runs (bold, italic, code, links) as the source
+//! Slint's StyledText draws, and while an answer streams a half-written
+//! token is held back so its markers never show.
 //!
 //! The window is opaque and is the sheet: the page reports what it needs
 //! to show everything (`output:glass {top: 0, height}`), and
 //! `windows::outputs::set_sheet` sizes a window that follows its
-//! transcript; one the person sized keeps its height (B-027).
+//! transcript; one the person sized keeps its height (B-027). While words
+//! stream the height asked for moves a step at a time (`stepped`), so the
+//! window glides to a new size now and then, not on every line.
+//!
+//! The field at the foot asks the next question in this window
+//! (`query:submit` from an answer window goes to that window).
 //!
 //! Keys (output.js, frame.js): Esc goes to the bar (panel mode) or back to
 //! the app below, F6 to the bar; Ctrl+N, Ctrl+Tab, Ctrl+W, Ctrl+Shift+W,
 //! Ctrl+Shift+C, Ctrl+., Ctrl+Shift+R, Ctrl+, Ctrl+H, Ctrl+M as before;
 //! Tab and Shift+Tab move a focus ring over the buttons, Enter or Space
-//! presses the ringed one; PageUp, PageDown, Up, Down, Home and End scroll;
+//! presses the ringed one; PageUp, PageDown, Up, Down, Home and End scroll
+//! (while the field at the foot has the keyboard, the keys that edit a
+//! line go to it); with a confirm card up, Enter allows and Esc skips;
 //! Alt+Space (or a right click on the title bar) opens the window menu,
 //! whose Move and Size take the arrows (Shift: 64 px), Enter keeps, Esc
 //! puts the window back.
@@ -39,7 +49,8 @@
 //!   (numbers, DIPs); `"atBottom"` and `"more"` (bool: within 8 px of the
 //!   end, or not); `"stick"`: follows new words (bool);
 //! - `"rows"`: rows in the model (number); `"measure"`: the reading
-//!   column's width (number); `"inputs"`: editable fields, always 0;
+//!   column's width (number); `"inputs"`: editable fields (the follow-up
+//!   field: 1 while it is shown);
 //! - `"copyAll"`: the title bar's Copy is shown (bool); `"target"` (bool);
 //! - `"menu"`: the open menu's rows (strings) or null;
 //! - `"md:<markdown>"`: how `<markdown>` parses, `{kinds, heads, items,
@@ -55,7 +66,8 @@ use base64::Engine as _;
 use regex::Regex;
 use serde_json::{json, Value};
 use slint::{
-    Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
+    Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, StyledText, Timer,
+    TimerMode, VecModel,
 };
 
 use super::markdown::{self, Line};
@@ -73,8 +85,19 @@ macro_rules! re {
 
 /// At most one rebuild per frame at 30 fps while words stream.
 const FLUSH: Duration = Duration::from_millis(33);
-/// Free models queue: after this long with no word the label counts.
+/// Free models queue: after this long with no word the label counts. The
+/// same silence in the middle of an answer brings the line back.
 const WAIT_SAY: Duration = Duration::from_secs(6);
+/// While words stream, the window's height moves in steps of this many
+/// DIPs (times the text size), and starts at OPEN_HEIGHT: a glide now and
+/// then, where every new line used to resize it.
+const GROW_STEP: f32 = 96.0;
+const OPEN_HEIGHT: f32 = 320.0;
+/// A table cell's least width per average character of its longest word
+/// (markdown::column_shape), at 14 px.
+const CELL_CHAR: f32 = 7.4;
+/// The gap between a table's columns (ui/output.slint).
+const CELL_GAP: f32 = 16.0;
 /// "Copied" stays this long.
 const FLASH: Duration = Duration::from_millis(1500);
 /// A confirm card's buttons wait this long (U45).
@@ -92,7 +115,35 @@ const VALUE_CHARS: usize = 560;
 
 const RESET_TEXT: &str = "Started over. The last conversation is in History.";
 const RESET_FAILED: &str = "Couldn't bring it back here. It is in History.";
-const EMPTY_TEXT: &str = "Your next question goes here.";
+const EMPTY_TEXT: &str = "Nothing here yet. Ask below, or from the bar.";
+const RETRYING: &str = "Retrying";
+/// The confirm card's middle button: the same step needs no card again in
+/// this task.
+const ALLOW_REST: &str = "Allow for the rest of this task";
+/// The key of the title bar's buttons in the Tab order (no row has it).
+const TOOL_KEY: &str = "@tool";
+/// The stop a wide table is in the Tab order: it has no button for the ring,
+/// so the block itself is ringed and takes Left and Right.
+const SIDE_ID: &str = "@side";
+/// One Left or Right moves a wide block this far (times the text size).
+const SIDE_STEP: f32 = 64.0;
+/// What the dot at the tail of a streaming answer says beside it.
+const WRITING: &str = "Writing";
+/// A question longer than this is not what a finished turn is shown from:
+/// the answer's own first line is.
+const ANCHOR_QUESTION_CHARS: usize = 280;
+const ANCHOR_QUESTION_LINES: usize = 4;
+
+/// The title bar's buttons Tab reaches, in the order they are drawn.
+fn tool_stops(copy_all: bool) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if copy_all {
+        v.push("copy-all");
+    }
+    v.extend(["history", "new", "minimize", "close"]);
+    v
+}
+const RETRY_FAILED: &str = "Couldn't try again. Check the connection, then press Retry.";
 const PRIVACY_URL: &str = "https://openrouter.ai/settings/privacy";
 const ALLOWED_AS_SIMILAR: &str = "Not asked again: you allowed this same step earlier in this task";
 
@@ -108,6 +159,7 @@ const G_DOWN: &str = "\u{E70D}";
 const G_UP: &str = "\u{E70E}";
 const G_INFO: &str = "\u{E946}";
 const G_CLOCK: &str = "\u{E916}";
+const G_MORE: &str = "\u{E712}";
 
 mod vk {
     pub const TAB: u16 = 0x09;
@@ -135,10 +187,14 @@ struct Btn {
     id: String,
     text: String,
     glyph: String,
+    /// Names a button that is only a glyph.
+    tip: String,
     prominent: bool,
     enabled: bool,
     checked: bool,
     focused: bool,
+    /// Held for a moment before it can be pressed (a confirm card).
+    hold: bool,
 }
 
 fn btn(id: impl Into<String>, text: impl Into<String>) -> Btn {
@@ -170,6 +226,16 @@ impl Btn {
         self.checked = on;
         self
     }
+
+    fn tip(mut self, t: &str) -> Self {
+        self.tip = t.to_string();
+        self
+    }
+
+    fn hold(mut self, on: bool) -> Self {
+        self.hold = on;
+        self
+    }
 }
 
 /// One drawn row (`OutRow` in Rust terms). `picture` is the id of the
@@ -179,6 +245,8 @@ struct Row {
     key: String,
     kind: &'static str,
     text: String,
+    /// The prose kinds: `text` with its runs, as StyledText's source.
+    rich: String,
     sub: String,
     extra: String,
     note: String,
@@ -193,6 +261,11 @@ struct Row {
     lines: Vec<String>,
     cells: Vec<String>,
     aligns: Vec<String>,
+    /// A table: columns to a row, each one's share and least width.
+    cols: i32,
+    weights: Vec<f32>,
+    widths: Vec<f32>,
+    wide: f32,
     buttons: Vec<Btn>,
     picture: u32,
 }
@@ -218,16 +291,26 @@ fn out_row(r: &Row, picture: Image) -> OutRow {
             id: b.id.as_str().into(),
             text: b.text.as_str().into(),
             glyph: b.glyph.as_str().into(),
+            tip: b.tip.as_str().into(),
             prominent: b.prominent,
             enabled: b.enabled,
             checked: b.checked,
             focused: b.focused,
+            hold: b.hold,
         })
         .collect();
+    // The source is this file's own (markdown::Inline::styled); if Slint
+    // will not read it, the words still show, unstyled.
+    let rich = if r.rich.is_empty() {
+        StyledText::default()
+    } else {
+        StyledText::from_markdown(&r.rich).unwrap_or_else(|_| StyledText::from_plain_text(&r.text))
+    };
     OutRow {
         key: r.key.as_str().into(),
         kind: r.kind.into(),
         text: r.text.as_str().into(),
+        rich,
         sub: r.sub.as_str().into(),
         extra: r.extra.as_str().into(),
         note: r.note.as_str().into(),
@@ -242,6 +325,10 @@ fn out_row(r: &Row, picture: Image) -> OutRow {
         lines: strings(&r.lines),
         cells: strings(&r.cells),
         aligns: strings(&r.aligns),
+        cols: r.cols,
+        weights: ModelRc::new(VecModel::from(r.weights.clone())),
+        widths: ModelRc::new(VecModel::from(r.widths.clone())),
+        wide: r.wide,
         buttons: ModelRc::new(VecModel::from(buttons)),
         picture,
     }
@@ -289,7 +376,8 @@ enum Pic {
 #[derive(Default)]
 struct Answer {
     raw: String,
-    /// `raw` parsed, and the length it was parsed at.
+    /// What of `raw` is shown, parsed, and the length it was parsed at
+    /// (a streaming answer shows `markdown::hold_back` of it).
     md: Vec<Line>,
     md_len: usize,
     stage: String,
@@ -324,6 +412,9 @@ struct Fault {
     never_ask: bool,
     retry_task: String,
     retry_busy: bool,
+    /// Retry was pressed: the row says so until the attempt starts, and
+    /// comes back as it was if it never does.
+    retrying: bool,
 }
 
 struct Step {
@@ -377,12 +468,21 @@ enum Pick {
     Header,
     Retry(String, String),
     Win(&'static str),
+    /// Something an answer's More menu does, by the answer's id.
+    Act(&'static str, u32),
+    /// A row's right-click item: `host::menu` knows what its label does
+    /// for this payload.
+    Ctx(Value, &'static str),
 }
 
 struct Menu {
     /// The error row a pick replaces.
     from: Option<u32>,
+    /// The answer whose More menu this is.
+    answer: Option<u32>,
     window: bool,
+    /// The catalogue's models are (or will be) listed in it.
+    models: bool,
     picks: Vec<Pick>,
     texts: Vec<String>,
     mark: i32,
@@ -427,6 +527,83 @@ struct St {
     step_waiting: bool,
     last_height: f32,
     mirror: Vec<Row>,
+    /// A turn just became whole (or a conversation was put back): the next
+    /// rebuild shows it from its first row.
+    land: bool,
+    /// The rows whose block is wider than its place, as the page reports
+    /// them (`side-wide`): Tab and the arrows reach those.
+    wide: HashSet<String>,
+    side_poke: i32,
+}
+
+/// The row a finished turn is shown from: its question when that is short
+/// (so the answer starts in view under it), else the answer's first row.
+/// Nothing when the transcript does not end in a finished answer.
+fn landing_row(items: &[Item], rows: &[Row]) -> Option<String> {
+    let (last, before) = match items {
+        [.., b, l] => (l, Some(b)),
+        [l] => (l, None),
+        [] => return None,
+    };
+    let Body::Answer(a) = &last.body else {
+        return None;
+    };
+    if a.busy || a.raw.is_empty() {
+        return None;
+    }
+    let has = |key: &str| rows.iter().any(|r| r.key == key);
+    if let Some(Item {
+        id,
+        body: Body::User(q),
+    }) = before
+    {
+        let short = q.chars().count() <= ANCHOR_QUESTION_CHARS
+            && q.lines().count() <= ANCHOR_QUESTION_LINES;
+        let key = format!("{id}.user");
+        if short && has(&key) {
+            return Some(key);
+        }
+    }
+    let prefix = format!("{}.", last.id);
+    rows.iter()
+        .find(|r| r.key.starts_with(&prefix))
+        .map(|r| r.key.clone())
+}
+
+/// The Tab stops of the rows: every enabled button, and a wide table as a
+/// stop of its own (a wide code block is reached through its Copy button).
+fn row_stops(rows: &[Row], wide: &HashSet<String>) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for r in rows {
+        if r.kind == "table" && wide.contains(&r.key) {
+            v.push((r.key.clone(), SIDE_ID.to_string()));
+        }
+        for b in r.buttons.iter().filter(|b| b.enabled) {
+            v.push((r.key.clone(), b.id.clone()));
+        }
+    }
+    v
+}
+
+/// The row whose wide block Left and Right scroll: the one the ring is on.
+fn side_target<'a>(focus: Option<&'a (String, String)>, wide: &HashSet<String>) -> Option<&'a str> {
+    focus
+        .map(|(key, _)| key.as_str())
+        .filter(|key| wide.contains(*key))
+}
+
+/// The block Left and Right move, if they are the block's at all: with the
+/// caret in the follow-up field they are the field's, even when the ring
+/// was left on a wide block before the click into the field.
+fn side_keys<'a>(
+    field: bool,
+    focus: Option<&'a (String, String)>,
+    wide: &HashSet<String>,
+) -> Option<&'a str> {
+    if field {
+        return None;
+    }
+    side_target(focus, wide)
 }
 
 fn push(st: &mut St, body: Body) -> u32 {
@@ -460,6 +637,26 @@ fn clear_placeholders(st: &mut St) {
     st.items
         .retain(|i| !matches!(i.body, Body::Reset { .. } | Body::Empty));
     st.reset_seq += 1;
+}
+
+/// Ends the answer `id` that was still streaming when another began: no
+/// longer busy, so its whole text shows (nothing held back) and its pulse
+/// goes. One that had no words yet leaves no row behind.
+fn end_live(items: &mut Vec<Item>, id: u32) {
+    let empty = items
+        .iter()
+        .any(|i| i.id == id && matches!(&i.body, Body::Answer(a) if a.raw.is_empty()));
+    if empty {
+        items.retain(|i| i.id != id);
+        return;
+    }
+    for i in items.iter_mut().filter(|i| i.id == id) {
+        if let Body::Answer(a) = &mut i.body {
+            a.busy = false;
+            a.stopping = false;
+            a.stage.clear();
+        }
+    }
 }
 
 fn set_title(st: &mut St, task: bool, text: &str, force: bool) {
@@ -669,7 +866,7 @@ fn answered_by(
     (name, provider_name(pid, given), id)
 }
 
-/// The full telemetry, for Copy details and the context menu.
+/// The full telemetry, for Copy error details and the context menu.
 fn usage_line(u: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(t) = num(u, "ttftMs").filter(|t| *t > 0.0) {
@@ -953,24 +1150,28 @@ fn copy_btn(cx: &Cx, row_key: &str, id: &str) -> Btn {
     btn(id, if done { "Copied" } else { "Copy" }).glyph(if done { G_CHECK } else { G_COPY })
 }
 
+/// The space over a block, in DIPs at the normal text size; the page
+/// scales it with the text. A heading stands well clear of what it ends
+/// and close to what it starts; list items sit close together.
 fn gap_before(line: &Line, prev: &Line) -> f32 {
     match (line, prev) {
-        (Line::Item { .. }, Line::Item { .. }) => 4.0,
-        (Line::Para { depth, .. }, _) if *depth > 0 => 4.0,
-        (Line::Code { depth, .. }, _) if *depth > 0 => 6.0,
-        (Line::Heading { .. }, _) => 18.0,
-        _ => 10.0,
+        (Line::Item { .. }, Line::Item { .. }) => 6.0,
+        (Line::Para { depth, .. }, _) if *depth > 0 => 6.0,
+        (Line::Code { depth, .. }, _) if *depth > 0 => 8.0,
+        (Line::Heading { .. }, _) => 22.0,
+        (_, Line::Heading { .. }) => 8.0,
+        _ => 12.0,
     }
 }
 
-/// A block's links as chips that open them, kept inline in its words too.
+/// A table cell's links as chips that open them: a cell is plain words.
 fn link_row(key: &str, text: &markdown::Inline, depth: i32, out: &mut Vec<Row>) {
     if text.links.is_empty() {
         return;
     }
     let mut r = row(format!("{key}.links"), "link");
     r.level = depth;
-    r.gap = 4.0;
+    r.gap = 6.0;
     for l in &text.links {
         let label = if l.host.is_empty() {
             l.label.clone()
@@ -983,6 +1184,15 @@ fn link_row(key: &str, text: &markdown::Inline, depth: i32, out: &mut Vec<Row>) 
     out.push(r);
 }
 
+/// A heading is bold from end to end, whatever else its words are.
+fn heading_source(text: &markdown::Inline) -> String {
+    let mut bold = text.clone();
+    for r in &mut bold.runs {
+        r.bold = true;
+    }
+    bold.styled()
+}
+
 fn md_rows(id: u32, tag: char, lines: &[Line], cx: &Cx, out: &mut Vec<Row>) {
     for (n, line) in lines.iter().enumerate() {
         let key = format!("{id}.{tag}{n}");
@@ -993,44 +1203,44 @@ fn md_rows(id: u32, tag: char, lines: &[Line], cx: &Cx, out: &mut Vec<Row>) {
         };
         match line {
             Line::Heading { level, text } => {
-                let mut r = row(key.clone(), "h");
+                let mut r = row(key, "h");
                 r.level = *level as i32;
                 r.text.clone_from(&text.text);
+                r.rich = heading_source(text);
                 r.gap = gap;
                 out.push(r);
-                link_row(&key, text, 0, out);
             }
             Line::Para { depth, text } => {
-                let mut r = row(key.clone(), "p");
+                let mut r = row(key, "p");
                 r.level = *depth as i32;
                 r.text.clone_from(&text.text);
+                r.rich = text.styled();
                 r.strong = text.strong;
                 r.mono = text.mono;
                 r.gap = gap;
                 out.push(r);
-                link_row(&key, text, *depth as i32, out);
             }
             Line::Item {
                 depth,
                 marker,
                 text,
             } => {
-                let mut r = row(key.clone(), "li");
+                let mut r = row(key, "li");
                 r.level = *depth as i32;
                 r.marker.clone_from(marker);
                 r.text.clone_from(&text.text);
+                r.rich = text.styled();
                 r.strong = text.strong;
                 r.mono = text.mono;
                 r.gap = gap;
                 out.push(r);
-                link_row(&key, text, *depth as i32 + 1, out);
             }
             Line::Quote(text) => {
-                let mut r = row(key.clone(), "quote");
+                let mut r = row(key, "quote");
                 r.text.clone_from(&text.text);
+                r.rich = text.styled();
                 r.gap = gap;
                 out.push(r);
-                link_row(&key, text, 0, out);
             }
             Line::Rule => {
                 let mut r = row(key, "hr");
@@ -1047,20 +1257,21 @@ fn md_rows(id: u32, tag: char, lines: &[Line], cx: &Cx, out: &mut Vec<Row>) {
                 out.push(r);
             }
             Line::Table { head, aligns, rows } => {
-                let aligns: Vec<String> = aligns.iter().map(|a| a.as_str().to_string()).collect();
-                let mut h = row(key.clone(), "table");
-                h.state = "head".into();
-                h.cells = head.iter().map(|c| c.text.clone()).collect();
-                h.aligns.clone_from(&aligns);
-                h.gap = gap;
-                out.push(h);
-                for (i, cells) in rows.iter().enumerate() {
-                    let mut r = row(format!("{key}.{i}"), "table");
-                    r.cells = cells.iter().map(|c| c.text.clone()).collect();
-                    r.aligns.clone_from(&aligns);
-                    r.gap = 4.0;
-                    out.push(r);
-                }
+                // The whole table is one row, so it scrolls sideways as one.
+                let shape = markdown::column_shape(head, rows);
+                let mut t = row(key.clone(), "table");
+                t.cols = head.len() as i32;
+                t.cells = head
+                    .iter()
+                    .chain(rows.iter().flatten())
+                    .map(|c| c.text.clone())
+                    .collect();
+                t.aligns = aligns.iter().map(|a| a.as_str().to_string()).collect();
+                t.weights = shape.iter().map(|s| s.0).collect();
+                t.widths = shape.iter().map(|s| s.1 * CELL_CHAR).collect();
+                t.wide = t.widths.iter().sum::<f32>() + CELL_GAP * (shape.len().max(1) - 1) as f32;
+                t.gap = gap;
+                out.push(t);
                 for (j, c) in head.iter().chain(rows.iter().flatten()).enumerate() {
                     link_row(&format!("{key}.l{j}"), c, 0, out);
                 }
@@ -1146,18 +1357,32 @@ fn answer_rows(id: u32, a: &mut Answer, cx: &Cx, out: &mut Vec<Row>) {
         r.text = or(&a.stage, "Thinking").to_string();
         out.push(r);
     } else {
-        if a.md_len != a.raw.len() {
-            a.md = markdown::lines(&a.raw);
-            a.md_len = a.raw.len();
+        // Mid-stream a token still being written stays off the page.
+        let shown = if a.busy {
+            markdown::hold_back(&a.raw)
+        } else {
+            a.raw.as_str()
+        };
+        if a.md_len != shown.len() {
+            a.md = markdown::lines(shown);
+            a.md_len = shown.len();
         }
         md_rows(id, 'm', &a.md, cx, out);
+        if a.busy {
+            // Still coming: a soft dot at the tail, and after a silence
+            // the line that says who is being waited for.
+            let mut r = row(format!("{id}.pulse"), "pulse");
+            r.text = or(&a.stage, WRITING).to_string();
+            r.gap = 8.0;
+            out.push(r);
+        }
     }
     if !a.busy && a.raw.is_empty() {
         return;
     }
     let key = format!("{id}.meta");
     let mut m = row(key.clone(), "meta");
-    m.gap = 8.0;
+    m.gap = 12.0;
     if a.busy {
         let label = if a.stopping { "Stopping" } else { "Stop" };
         m.buttons.push(btn("stop", label).off(a.stopping));
@@ -1167,19 +1392,19 @@ fn answer_rows(id: u32, a: &mut Answer, cx: &Cx, out: &mut Vec<Row>) {
     }
     let steps = !a.busy && markdown::reads_as_steps(&a.raw);
     if steps {
-        m.buttons.push(btn("do-it", "Do it"));
+        m.buttons.push(btn("do-it", "Do these steps"));
     }
     if a.retry && !a.busy {
-        m.buttons.push(btn("retry", "").glyph(G_REFRESH));
-        m.buttons.push(btn("retry-more", "").glyph(G_DOWN));
+        m.buttons.push(btn("retry", "Retry").glyph(G_REFRESH));
     }
     if !a.offer.is_empty() && !steps && !a.busy {
         m.buttons
             .push(btn("do-instead", "Do this instead").off(a.offer_busy));
     }
-    if a.sent.is_some() {
-        m.buttons
-            .push(btn("sent", "What was sent").checked(a.sent_open));
+    if !a.busy {
+        // The rest (another model, the markdown, what was sent) is one
+        // press away and out of the row.
+        m.buttons.push(btn("more", "").glyph(G_MORE).tip("More"));
     }
     if let Some(u) = &a.usage {
         m.sub = quiet_usage(u, a.sent.as_ref().unwrap_or(&NULL), cx);
@@ -1192,14 +1417,31 @@ fn answer_rows(id: u32, a: &mut Answer, cx: &Cx, out: &mut Vec<Row>) {
     }
 }
 
-fn retry_split(r: &mut Row, text: &str) {
+fn retry_split(r: &mut Row, text: &str, more: bool) {
     r.buttons.push(btn("retry", text).glyph(G_REFRESH));
-    r.buttons.push(btn("retry-more", "").glyph(G_DOWN));
+    // A row that already offers another service by name ("Use Claude
+    // Code") does not also carry an unnamed arrow for the same thing.
+    if !more {
+        return;
+    }
+    r.buttons.push(
+        btn("retry-more", "")
+            .glyph(G_DOWN)
+            .tip("Retry with another model"),
+    );
 }
 
 fn fault_row(id: u32, f: &Fault, cx: &Cx) -> Row {
     let neutral = f.note || f.quiet;
     let key = format!("{id}.err");
+    if f.retrying {
+        // The same row, waiting: nothing to press until the attempt starts
+        // (query:start takes the row away) or fails (the row comes back).
+        let mut r = row(key, "note");
+        r.state = "retrying".into();
+        r.text = RETRYING.into();
+        return r;
+    }
     let mut r = row(key.clone(), if neutral { "note" } else { "error" });
     if !neutral {
         r.state = "error".into();
@@ -1212,6 +1454,10 @@ fn fault_row(id: u32, f: &Fault, cx: &Cx) -> Row {
         G_INFO.into()
     };
     r.text = fault_text(f, cx.now);
+    let hops = f
+        .actions
+        .iter()
+        .any(|a| or(s(a, "id"), s(a, "action")).eq_ignore_ascii_case("hop"));
     for (i, a) in f.actions.iter().enumerate() {
         let aid = or(s(a, "id"), s(a, "action")).to_lowercase();
         let label = s(a, "label");
@@ -1221,7 +1467,7 @@ fn fault_row(id: u32, f: &Fault, cx: &Cx) -> Row {
             r.buttons
                 .push(if f.never_ask { b.glyph(G_CHECK) } else { b });
         } else if aid == "retry" && !f.question.is_empty() {
-            retry_split(&mut r, "Retry");
+            retry_split(&mut r, "Retry", !hops);
         } else if aid == "copy-details" {
             let done = cx.flashed(&format!("{key}/{bid}"));
             r.buttons.push(btn(
@@ -1229,7 +1475,9 @@ fn fault_row(id: u32, f: &Fault, cx: &Cx) -> Row {
                 if done {
                     "Copied"
                 } else {
-                    or(label, "Copy details")
+                    // Says what the details are of, whatever the
+                    // action's own label is.
+                    "Copy error details"
                 },
             ));
         } else {
@@ -1243,7 +1491,7 @@ fn fault_row(id: u32, f: &Fault, cx: &Cx) -> Row {
         }
     }
     if f.actions.is_empty() && !f.question.is_empty() {
-        retry_split(&mut r, "Retry");
+        retry_split(&mut r, "Retry", true);
     }
     if !f.retry_task.is_empty() {
         r.buttons.push(btn("retry-task", "Retry").off(f.retry_busy));
@@ -1362,16 +1610,28 @@ fn trail_rows(id: u32, t: &Trail, cx: &Cx, out: &mut Vec<Row>) {
         }
         r.gap = 10.0;
         let ready = c.settled && !c.answered;
+        // Held for a moment so a key already on its way down cannot answer:
+        // a fill runs across each button meanwhile.
+        let hold = !c.settled;
         if !c.seen {
             r.buttons.push(btn("show-all", "Show all"));
         }
-        r.buttons.push(btn("skip", "Skip").off(!ready));
-        if c.similar {
-            r.buttons
-                .push(btn("similar", "Allow similar").off(!ready || !c.seen));
-        }
+        // Each button says what it covers: this step, or the whole task.
         r.buttons
-            .push(btn("allow", "Allow").prominent().off(!ready || !c.seen));
+            .push(btn("skip", "Skip this step").off(!ready).hold(hold));
+        if c.similar {
+            r.buttons.push(
+                btn("similar", ALLOW_REST)
+                    .off(!ready || !c.seen)
+                    .hold(hold && c.seen),
+            );
+        }
+        r.buttons.push(
+            btn("allow", "Allow once")
+                .prominent()
+                .off(!ready || !c.seen)
+                .hold(hold && c.seen),
+        );
         out.push(r);
     }
     if let Some(b) = &t.banner {
@@ -1392,7 +1652,7 @@ fn trail_rows(id: u32, t: &Trail, cx: &Cx, out: &mut Vec<Row>) {
         m.buttons.push(btn("answer", "Just answer"));
     }
     if !t.ended {
-        let label = if t.stopping { "Stopping" } else { "Stop" };
+        let label = if t.stopping { "Stopping" } else { "Stop task" };
         m.buttons.push(btn("stop", label).off(t.stopping));
     }
     m.sub.clone_from(&t.usage);
@@ -1416,17 +1676,13 @@ fn build_rows(st: &mut St, now: Instant) -> Vec<Row> {
         now,
     };
     let mut out = Vec::new();
-    let mut title_seen = false;
     for item in items.iter_mut() {
         let start = out.len();
         let id = item.id;
         match &mut item.body {
             Body::User(text) => {
-                // The first question is the title; the transcript skips it.
-                if !title_seen {
-                    title_seen = true;
-                    continue;
-                }
+                // Every question is a bubble, the first one too: the title
+                // bar only has room for its opening words.
                 let mut r = row(format!("{id}.user"), "user");
                 r.text.clone_from(text);
                 out.push(r);
@@ -1475,6 +1731,8 @@ fn build_rows(st: &mut St, now: Instant) -> Vec<Row> {
             if let Some(r) = out.get_mut(start) {
                 r.gap = r.gap.max(16.0);
             }
+        } else if let Some(r) = out.get_mut(start) {
+            r.gap = r.gap.max(4.0);
         }
     }
     out
@@ -1571,6 +1829,25 @@ fn menu_groups(r: &Value) -> Vec<Group<'_>> {
 
 type MenuFill = (Vec<OutMenuRow>, Vec<Pick>, Vec<String>, i32);
 
+/// What a model in the menu costs, in a word beside its name. Nothing while
+/// only free models are listed: every row would say the same. Once paid ones
+/// are listed too, each row says which it is, and a program signed in on
+/// this PC (Claude Code, Codex, Gemini CLI) says whose account it uses.
+fn cost_note(free: bool, show_paid: bool, provider: &str) -> &'static str {
+    if !show_paid {
+        return "";
+    }
+    if free {
+        return "free";
+    }
+    let cli = crate::llm::provider::Provider::from_id(provider).is_some_and(|p| p.is_cli());
+    if cli {
+        "your sign-in"
+    } else {
+        "paid"
+    }
+}
+
 fn retry_rows(cat: &Value, show_paid: bool, names: &HashMap<String, String>) -> MenuFill {
     let (mut rows, mut picks, mut texts) = (Vec::new(), Vec::new(), Vec::new());
     let mut mark = -1;
@@ -1589,11 +1866,7 @@ fn retry_rows(cat: &Value, show_paid: bool, names: &HashMap<String, String>) -> 
             if checked && mark < 0 {
                 mark = rows.len() as i32;
             }
-            let note = if truthy(m, "free") && show_paid {
-                "free"
-            } else {
-                ""
-            };
+            let note = cost_note(truthy(m, "free"), show_paid, &g.provider);
             rows.push(OutMenuRow {
                 header: false,
                 text: name.as_str().into(),
@@ -1611,6 +1884,90 @@ fn retry_rows(cat: &Value, show_paid: bool, names: &HashMap<String, String>) -> 
             .map_or(-1, |i| i as i32);
     }
     (rows, picks, texts, mark)
+}
+
+/// The height a streaming answer asks its window for: the next step up
+/// from what it needs, and never under the opening height, so the window
+/// changes size once in a while and glides there.
+fn stepped(content: f32, scale: f32) -> f32 {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let step = GROW_STEP * scale;
+    ((content / step).ceil() * step).max(OPEN_HEIGHT * scale)
+}
+
+/// A task is under way in this window.
+fn running_trail(st: &St) -> bool {
+    st.trail.is_some_and(|id| {
+        st.items
+            .iter()
+            .any(|i| i.id == id && matches!(&i.body, Body::Trail(t) if !t.ended))
+    })
+}
+
+/// An answer as its right-click and More menus hand it on: the words as
+/// shown, and the markdown they came from.
+fn answer_payload(a: &Answer) -> Value {
+    json!({
+        "kind": "answer",
+        "text": markdown::shown(&a.md),
+        "markdown": a.raw,
+        "question": a.question,
+        "selection": "",
+        "details": a.details,
+    })
+}
+
+/// An answer's More menu: what the row no longer has room for, then the
+/// models to ask again with (when this is the answer Retry would redo).
+fn more_rows(st: &St, id: u32, models: MenuFill) -> MenuFill {
+    let (mut rows, mut picks, mut texts) = (Vec::new(), Vec::new(), Vec::new());
+    let answer = st
+        .items
+        .iter()
+        .find(|i| i.id == id)
+        .and_then(|i| match &i.body {
+            Body::Answer(a) => Some(a),
+            _ => None,
+        });
+    let mut add = |text: &str, checked: bool, what: &'static str| {
+        rows.push(OutMenuRow {
+            text: text.into(),
+            checked,
+            ..OutMenuRow::default()
+        });
+        picks.push(Pick::Act(what, id));
+        texts.push(text.to_string());
+    };
+    add("Copy as Markdown", false, "copy-md");
+    let Some(a) = answer else {
+        return (rows, picks, texts, 0);
+    };
+    if a.sent.is_some() {
+        add("Show what was sent to the AI", a.sent_open, "sent");
+    }
+    if a.retry {
+        let (m_rows, m_picks, m_texts, _) = models;
+        if !m_rows.is_empty() {
+            rows.push(OutMenuRow {
+                header: true,
+                text: "Ask again with another model".into(),
+                ..OutMenuRow::default()
+            });
+            picks.push(Pick::Header);
+            texts.push("Ask again with another model".into());
+            // One list under one heading: the providers' own headings
+            // would make a short menu long.
+            for ((r, p), t) in m_rows.into_iter().zip(m_picks).zip(m_texts) {
+                if matches!(p, Pick::Header) {
+                    continue;
+                }
+                rows.push(r);
+                picks.push(p);
+                texts.push(t);
+            }
+        }
+    }
+    (rows, picks, texts, 0)
 }
 
 fn is_zoomed(hwnd: isize) -> bool {
@@ -1675,6 +2032,8 @@ pub struct OutputPage {
 impl OutputPage {
     pub fn new(label: &str, spec: platform::Spec) -> Result<Rc<Self>, String> {
         let (ui, hwnd) = super::create(spec, OutputWindow::new)?;
+        // glass lane: this window's GlassSurfaces get their plates.
+        super::glass::attach(&ui, hwnd);
         let model = Rc::new(VecModel::<OutRow>::default());
         ui.set_rows(ModelRc::from(model.clone()));
         let page = Rc::new_cyclic(|me| OutputPage {
@@ -1712,9 +2071,21 @@ impl OutputPage {
             }
         });
         let me = self.me.clone();
-        ui.on_row_context(move |key| {
+        ui.on_row_context(move |key, x, y| {
             if let Some(p) = me.upgrade() {
-                p.on_context(&key);
+                p.on_context(&key, (x, y, y));
+            }
+        });
+        let me = self.me.clone();
+        ui.on_link(move |url| {
+            if let Some(p) = me.upgrade() {
+                p.open_link(&url);
+            }
+        });
+        let me = self.me.clone();
+        ui.on_follow(move |text| {
+            if let Some(p) = me.upgrade() {
+                p.follow_up(&text);
             }
         });
         let me = self.me.clone();
@@ -1739,6 +2110,12 @@ impl OutputPage {
         ui.on_menu_close(move || {
             if let Some(p) = me.upgrade() {
                 p.close_menu();
+            }
+        });
+        let me = self.me.clone();
+        ui.on_side_wide(move |key, wide| {
+            if let Some(p) = me.upgrade() {
+                p.on_side_wide(&key, wide);
             }
         });
         let me = self.me.clone();
@@ -1795,8 +2172,19 @@ impl OutputPage {
         st.flashes.retain(|(_, t)| now.duration_since(*t) < FLASH);
         let mut rows = build_rows(st, now);
         let mut found = false;
+        let copy_all = answer_count(st) > 1;
+        let mut tool = "";
         if let Some((fk, fid)) = &st.focus {
+            if fk == TOOL_KEY {
+                if let Some(t) = tool_stops(copy_all).into_iter().find(|t| t == fid) {
+                    tool = t;
+                    found = true;
+                }
+            }
             for r in rows.iter_mut().filter(|r| &r.key == fk) {
+                if fid == SIDE_ID && st.wide.contains(fk) {
+                    found = true;
+                }
                 for b in r.buttons.iter_mut().filter(|b| &b.id == fid && b.enabled) {
                     b.focused = true;
                     found = true;
@@ -1806,6 +2194,7 @@ impl OutputPage {
         if !found {
             st.focus = None;
         }
+        self.ui.set_tool_focus(tool.into());
         let mut old = std::mem::take(&mut st.mirror);
         let mut i = 0;
         while i < rows.len() {
@@ -1831,12 +2220,49 @@ impl OutputPage {
             self.model.remove(rows.len());
         }
         st.mirror = rows;
+        // A row that left takes its "wide" mark with it.
+        if !st.wide.is_empty() {
+            let St { wide, mirror, .. } = &mut *st;
+            wide.retain(|k| mirror.iter().any(|r| &r.key == k));
+        }
+        self.ui.set_side_key(
+            side_target(st.focus.as_ref(), &st.wide)
+                .unwrap_or("")
+                .into(),
+        );
+        if std::mem::take(&mut st.land) {
+            // The turn is whole: the page shows it from its first row,
+            // unless the person had scrolled away (ui/output.slint, land).
+            if let Some(key) = landing_row(&st.items, &st.mirror) {
+                self.ui.set_anchor(key.into());
+                self.ui.invoke_land();
+            }
+        }
         self.ui.set_sheet_title(st.title.as_str().into());
         self.ui.set_task_kind(st.task_kind);
-        self.ui.set_copy_all_shown(answer_count(st) > 1);
+        self.ui.set_copy_all_shown(copy_all);
         self.ui
             .set_copy_all_done(st.flashes.iter().any(|(k, _)| k == "copy-all"));
         self.ui.set_target(st.target && st.mode == "panel");
+        let running = running_trail(st);
+        let retrying = st
+            .items
+            .iter()
+            .any(|i| matches!(&i.body, Body::Error(f) if f.retrying));
+        self.ui.set_busy(st.live.is_some() || running || retrying);
+        // A task that is running takes its answers in the bar; anything
+        // else can be followed up right here.
+        self.ui.set_follow_shown(!running);
+        self.ui.set_follow_enabled(st.live.is_none());
+        let asked = st.items.iter().any(|i| matches!(i.body, Body::User(_)));
+        self.ui.set_follow_hint(
+            if asked {
+                "Ask a follow-up"
+            } else {
+                "Ask a question"
+            }
+            .into(),
+        );
         drop(guard);
         // Reading the height lays the page out now, so the window follows
         // the rows just set without waiting on a `changed` handler.
@@ -1879,8 +2305,10 @@ impl OutputPage {
                 let who = or(&st.wait_model, "the model").to_string();
                 let live = st.live;
                 let mut waiting = false;
+                // `t0` is the start, then the last word: the same line
+                // counts the wait for the first word and a silence later.
                 if let Some(a) = live.and_then(|id| answer_mut(&mut st, id)) {
-                    if a.raw.is_empty() {
+                    if a.busy {
                         waiting = true;
                         if elapsed >= WAIT_SAY {
                             let n = elapsed.as_secs_f64().round() as u64;
@@ -1904,14 +2332,44 @@ impl OutputPage {
     }
 
     fn report_height(&self, h: f32) {
-        {
+        if h <= 0.0 {
+            return;
+        }
+        let h = {
             let mut st = self.st.borrow_mut();
-            if (h - st.last_height).abs() < 0.5 || h <= 0.0 {
+            // While words stream the window moves a step at a time; the
+            // exact height is asked for once the answer is whole.
+            let h = if st.live.is_some() {
+                stepped(h, self.scale.get())
+            } else {
+                h
+            };
+            if (h - st.last_height).abs() < 0.5 {
                 return;
             }
             st.last_height = h;
-        }
+            h
+        };
         self.send("output:glass", json!({ "top": 0, "height": h.round() }));
+    }
+
+    /// A link in the answer's words. Only the web opens from here.
+    fn open_link(&self, url: &str) {
+        if url.starts_with("https://") || url.starts_with("http://") {
+            self.send("open-external", json!({ "url": url }));
+        }
+    }
+
+    /// The field at the foot: the next question, asked in this window.
+    fn follow_up(&self, text: &str) {
+        let q = text.trim();
+        if q.is_empty() || self.st.borrow().live.is_some() {
+            return;
+        }
+        self.close_menu();
+        self.ui.invoke_clear_follow();
+        self.ui.invoke_scroll_end();
+        self.send("query:submit", json!({ "question": q }));
     }
 
     fn copy(&self, text: &str, said: &str, flash: String) {
@@ -1928,7 +2386,11 @@ impl OutputPage {
         self.schedule_in(FLASH + Duration::from_millis(20));
     }
 
-    fn retry_here(&self, provider: &str, model: &str) {
+    /// Asks again here, with another model when one is named. `from` is
+    /// the error row the retry was pressed on: it turns into "Retrying"
+    /// and stays until the attempt starts (query:start takes it away). If
+    /// the attempt never starts, the row comes back with its buttons.
+    fn retry_here(&self, from: Option<u32>, provider: &str, model: &str) {
         let mut p = json!({ "label": self.label });
         if !provider.is_empty() {
             p["provider"] = json!(provider);
@@ -1936,7 +2398,47 @@ impl OutputPage {
         if !model.is_empty() {
             p["model"] = json!(model);
         }
-        self.send("query:retry", p);
+        if let Some(id) = from {
+            self.set_retrying(id, true);
+        }
+        let me = self.me.clone();
+        bridge::call(&self.label, "query:retry", p, move |r| {
+            let Some(page) = me.upgrade() else {
+                return;
+            };
+            let Some(id) = from else {
+                return;
+            };
+            // Still "Retrying" when the call is over: no attempt started.
+            let stuck = page
+                .st
+                .borrow()
+                .items
+                .iter()
+                .any(|i| i.id == id && matches!(&i.body, Body::Error(f) if f.retrying));
+            if !stuck {
+                return;
+            }
+            page.set_retrying(id, false);
+            let nothing = matches!(&r, Ok(v) if s(v, "status") == "nothing-to-retry");
+            if r.is_err() || nothing {
+                page.say(RETRY_FAILED, true);
+            }
+        });
+    }
+
+    fn set_retrying(&self, id: u32, on: bool) {
+        {
+            let mut st = self.st.borrow_mut();
+            for i in st.items.iter_mut().filter(|i| i.id == id) {
+                if let Body::Error(f) = &mut i.body {
+                    f.retrying = on;
+                    f.ends = None;
+                }
+            }
+        }
+        self.sync_tick();
+        self.schedule();
     }
 
     fn remove_item(&self, id: u32) {
@@ -2043,15 +2545,22 @@ impl OutputPage {
         {
             let mut st = self.st.borrow_mut();
             st.last_gen = gen_of(p);
+            // An answer still streaming is over: its own `query:done` is
+            // older than this start and will be dropped, so it is ended
+            // here, or its held-back tail and its pulse would stay forever.
+            if let Some(old) = st.live.take() {
+                end_live(&mut st.items, old);
+            }
             clear_placeholders(&mut st);
             for i in st.items.iter_mut() {
                 if let Body::Error(f) = &mut i.body {
                     f.ends = None;
                 }
             }
-            // A busy note is replaced by the attempt it counted down to.
+            // A busy note is replaced by the attempt it counted down to,
+            // and a row that said "Retrying" by the retry itself.
             st.items
-                .retain(|i| !matches!(&i.body, Body::Error(f) if f.note));
+                .retain(|i| !matches!(&i.body, Body::Error(f) if f.note || f.retrying));
             for i in st.items.iter_mut() {
                 if let Body::Answer(a) = &mut i.body {
                     a.retry = false;
@@ -2109,6 +2618,10 @@ impl OutputPage {
         if let Some(a) = answer_mut(&mut st, id) {
             a.raw.push_str(text);
             a.stage.clear();
+        }
+        // The silence is counted from the last word.
+        if let Some((_, said)) = st.wait {
+            st.wait = Some((Instant::now(), said));
         }
         drop(st);
         self.schedule();
@@ -2173,6 +2686,8 @@ impl OutputPage {
                         a.offer = offer;
                         announce = Some(markdown::first_sentence(&a.raw));
                     }
+                    // Whole now: shown from where it starts, not its end.
+                    st.land = true;
                 }
             }
         }
@@ -2212,6 +2727,10 @@ impl OutputPage {
                     a.stage.clear();
                 }
             }
+            // A retry that failed: its "Retrying" row gives way to what
+            // went wrong this time.
+            st.items
+                .retain(|i| !matches!(&i.body, Body::Error(f) if f.retrying));
             let message = s(p, "message").to_string();
             let note = s(p, "tone") == "note";
             let retry_ms = num(p, "retryInMs").unwrap_or(0.0);
@@ -2351,6 +2870,8 @@ impl OutputPage {
             if let Some(a) = last.and_then(|id| answer_mut(&mut st, id)) {
                 a.retry = !a.question.is_empty();
             }
+            // Put back whole: the last answer is shown from its start.
+            st.land = true;
             list.is_some_and(|l| !l.is_empty())
         };
         if any {
@@ -2570,9 +3091,14 @@ impl OutputPage {
             } else {
                 " The text that will be typed is in the card."
             };
-            let again = if similar { ", Allow similar" } else { "" };
-            let heard =
-                format!("Asking first: {text}{because}.{typed} Tab to Skip{again} or Allow.");
+            let again = if similar {
+                format!(", {ALLOW_REST}")
+            } else {
+                String::new()
+            };
+            let heard = format!(
+                "Asking first: {text}{because}.{typed} Enter allows once, Esc skips this step. Tab to Skip this step{again} or Allow once."
+            );
             let card = Card {
                 id: p.get("id").cloned().unwrap_or(Value::Null),
                 text,
@@ -2609,11 +3135,19 @@ impl OutputPage {
             let Some(tid) = st.trail else {
                 return;
             };
+            let mut focus = None;
             if let Some(c) = trail_mut(&mut st, tid)
                 .and_then(|t| t.card.as_mut())
                 .filter(|c| c.seq == seq)
             {
                 c.settled = true;
+                // Enter answers the card: Allow, or Show all when there is
+                // more to read first.
+                let on = if c.seen { "allow" } else { "show-all" };
+                focus = Some((format!("{tid}.card{}", c.seq), on.to_string()));
+            }
+            if focus.is_some() {
+                st.focus = focus;
             }
         }
         self.schedule();
@@ -2817,15 +3351,16 @@ impl OutputPage {
                 })
         };
         match kind {
-            Some(1) if id == "retry-more" => self.open_retry_menu(None, at),
+            Some(1) if id == "more" => self.open_more_menu(item, at),
             Some(1) if id == "copy" => {
-                let raw = {
+                // What the page shows; the markdown is in the More menu.
+                let text = {
                     let mut st = self.st.borrow_mut();
                     answer_mut(&mut st, item)
-                        .map(|a| a.raw.clone())
+                        .map(|a| markdown::shown(&a.md))
                         .unwrap_or_default()
                 };
-                self.copy(&raw, "Copied the answer", format!("{key}/{id}"));
+                self.copy(&text, "Copied the answer", format!("{key}/{id}"));
             }
             Some(1) => self.answer_button(item, id),
             Some(2) if id == "retry-more" => self.open_retry_menu(Some(item), at),
@@ -2890,7 +3425,7 @@ impl OutputPage {
             }
             "retry" => {
                 drop(st);
-                self.retry_here("", "");
+                self.retry_here(None, "", "");
             }
             "do-instead" => {
                 if a.offer_busy {
@@ -2972,8 +3507,7 @@ impl OutputPage {
 
     fn fault_button(&self, item: u32, key: &str, id: &str) {
         if id == "retry" {
-            self.remove_item(item);
-            self.retry_here("", "");
+            self.retry_here(Some(item), "", "");
             return;
         }
         if id == "retry-task" {
@@ -3081,23 +3615,20 @@ impl OutputPage {
                 let url = or(s(&a, "url"), PRIVACY_URL);
                 self.send("open-external", json!({ "url": url }));
             }
-            "retry" | "try-now" | "test-again" => {
-                self.remove_item(item);
-                self.retry_here("", "");
-            }
+            "retry" | "try-now" | "test-again" => self.retry_here(Some(item), "", ""),
             "hop" => {
-                self.remove_item(item);
                 let (hp, hm) = (s(&a, "provider").to_string(), s(&a, "model").to_string());
                 if never_ask {
+                    self.set_retrying(item, true);
                     let me = self.me.clone();
                     let payload = json!({ "askBeforePaid": false });
                     bridge::call(&self.label, "settings:set-failover", payload, move |_| {
                         if let Some(p) = me.upgrade() {
-                            p.retry_here(&hp, &hm);
+                            p.retry_here(Some(item), &hp, &hm);
                         }
                     });
                 } else {
-                    self.retry_here(&hp, &hm);
+                    self.retry_here(Some(item), &hp, &hm);
                 }
             }
             "wait" | "keep-waiting" => {
@@ -3157,6 +3688,8 @@ impl OutputPage {
                     c.all = true;
                     c.seen = true;
                 }
+                // Read whole: Enter is Allow from here.
+                st.focus = Some((key.to_string(), "allow".into()));
             }
             "skip" | "allow" | "similar" => {
                 let Some(c) = t.card.as_mut() else {
@@ -3259,7 +3792,9 @@ impl OutputPage {
         });
     }
 
-    fn on_context(&self, key: &str) {
+    /// A right press on a row: its menu, drawn in the window where the
+    /// pointer is (the same menu the buttons open, not a system one).
+    fn on_context(&self, key: &str, at: (f32, f32, f32)) {
         let mut parts = key.split('.');
         let Some(item) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
             return;
@@ -3271,13 +3806,7 @@ impl OutputPage {
                 return;
             };
             match &i.body {
-                Body::Answer(a) if !a.raw.is_empty() => json!({
-                    "kind": "answer",
-                    "text": a.raw,
-                    "question": a.question,
-                    "selection": "",
-                    "details": a.details,
-                }),
+                Body::Answer(a) if !a.raw.is_empty() && !a.busy => answer_payload(a),
                 Body::Trail(t) => {
                     let text = if let Some(sid) = tag.strip_prefix('s') {
                         t.steps
@@ -3297,7 +3826,34 @@ impl OutputPage {
                 _ => return,
             }
         };
-        self.send("ui:context-menu", payload);
+        let labels = crate::host::menu::item_labels(&payload);
+        if labels.is_empty() {
+            return;
+        }
+        self.close_menu();
+        let rows: Vec<OutMenuRow> = labels
+            .iter()
+            .map(|t| OutMenuRow {
+                text: (*t).into(),
+                ..OutMenuRow::default()
+            })
+            .collect();
+        let texts: Vec<String> = labels.iter().map(|t| (*t).to_string()).collect();
+        let picks: Vec<Pick> = labels
+            .iter()
+            .map(|t| Pick::Ctx(payload.clone(), t))
+            .collect();
+        self.st.borrow_mut().menu = Some(Menu {
+            from: None,
+            answer: None,
+            window: true,
+            models: false,
+            picks: Vec::new(),
+            texts: Vec::new(),
+            mark: 0,
+        });
+        self.show_menu((rows, picks, texts, 0), "");
+        self.place_menu(at);
     }
 
     // -------------------------------------------------------------- menus
@@ -3323,7 +3879,17 @@ impl OutputPage {
 
     /// Retry with another model (U20), under its chevron.
     fn open_retry_menu(&self, from: Option<u32>, at: (f32, f32, f32)) {
-        let toggle = self.st.borrow().menu.as_ref().is_some_and(|m| !m.window);
+        self.open_models_menu(from, None, at);
+    }
+
+    /// An answer's More menu: the markdown, what was sent, and the same
+    /// question again with another model.
+    fn open_more_menu(&self, answer: u32, at: (f32, f32, f32)) {
+        self.open_models_menu(None, Some(answer), at);
+    }
+
+    fn open_models_menu(&self, from: Option<u32>, answer: Option<u32>, at: (f32, f32, f32)) {
+        let toggle = self.st.borrow().menu.as_ref().is_some_and(|m| m.models);
         self.close_menu();
         if toggle {
             return;
@@ -3332,7 +3898,9 @@ impl OutputPage {
             let mut st = self.st.borrow_mut();
             st.menu = Some(Menu {
                 from,
+                answer,
                 window: false,
+                models: true,
                 picks: Vec::new(),
                 texts: Vec::new(),
                 mark: -1,
@@ -3353,12 +3921,16 @@ impl OutputPage {
     fn refill_retry_menu(&self) {
         let (fill, empty) = {
             let st = self.st.borrow();
-            if !st.menu.as_ref().is_some_and(|m| !m.window) {
+            let Some(menu) = st.menu.as_ref().filter(|m| m.models) else {
                 return;
-            }
-            let fill = match &st.catalogue {
+            };
+            let models = match &st.catalogue {
                 Some(c) => retry_rows(c, st.show_paid, &st.names),
                 None => (Vec::new(), Vec::new(), Vec::new(), -1),
+            };
+            let fill = match menu.answer {
+                Some(id) => more_rows(&st, id, models),
+                None => models,
             };
             let empty = if st.catalogue.is_none() && !st.catalogue_failed {
                 "Loading models\u{2026}"
@@ -3393,7 +3965,9 @@ impl OutputPage {
         let picks: Vec<Pick> = names.iter().map(|(_, c)| Pick::Win(c)).collect();
         self.st.borrow_mut().menu = Some(Menu {
             from: None,
+            answer: None,
             window: true,
+            models: false,
             picks: Vec::new(),
             texts: Vec::new(),
             mark: 0,
@@ -3420,11 +3994,13 @@ impl OutputPage {
         };
         self.ui.set_menu_open(false);
         match pick {
-            Some(Pick::Retry(p, m)) => {
-                if let Some(id) = from {
-                    self.remove_item(id);
+            Some(Pick::Retry(p, m)) => self.retry_here(from, &p, &m),
+            Some(Pick::Act(what, id)) => self.more_pick(what, id),
+            Some(Pick::Ctx(payload, label)) => {
+                crate::host::menu::pick(&payload, label);
+                if label.starts_with("Copy") {
+                    self.say("Copied", false);
                 }
-                self.retry_here(&p, &m);
             }
             Some(Pick::Win(cmd)) => match cmd {
                 "move" => self.start_adjust(false),
@@ -3435,6 +4011,22 @@ impl OutputPage {
                 _ => {}
             },
             Some(Pick::Header) | None => {}
+        }
+    }
+
+    fn more_pick(&self, what: &str, id: u32) {
+        match what {
+            "copy-md" => {
+                let raw = {
+                    let mut st = self.st.borrow_mut();
+                    answer_mut(&mut st, id)
+                        .map(|a| a.raw.clone())
+                        .unwrap_or_default()
+                };
+                self.copy(&raw, "Copied as Markdown", format!("{id}.meta/copy"));
+            }
+            "sent" => self.answer_button(id, "sent"),
+            _ => {}
         }
     }
 
@@ -3573,14 +4165,15 @@ impl OutputPage {
 
     fn focusables(&self) -> Vec<(String, String)> {
         let st = self.st.borrow();
-        st.mirror
-            .iter()
-            .flat_map(|r| {
-                r.buttons
-                    .iter()
-                    .filter(|b| b.enabled)
-                    .map(move |b| (r.key.clone(), b.id.clone()))
-            })
+        // The rows' buttons first (a card's Allow is where Tab should land),
+        // then the title bar's.
+        row_stops(&st.mirror, &st.wide)
+            .into_iter()
+            .chain(
+                tool_stops(answer_count(&st) > 1)
+                    .into_iter()
+                    .map(|t| (TOOL_KEY.to_string(), t.to_string())),
+            )
             .collect()
     }
 
@@ -3604,12 +4197,75 @@ impl OutputPage {
             };
             st.focus = Some(list.swap_remove(i));
         }
+        self.say_side();
         self.schedule();
         true
     }
 
+    /// The page found a block wider than its place, or one that fits again.
+    fn on_side_wide(&self, key: &str, wide: bool) {
+        // The page says this while it lays itself out, which a read from
+        // Rust can start: when the state is in use, it is noted a turn later.
+        let Ok(mut st) = self.st.try_borrow_mut() else {
+            let (me, key) = (self.me.clone(), key.to_string());
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(p) = me.upgrade() {
+                    p.on_side_wide(&key, wide);
+                }
+            });
+            return;
+        };
+        let changed = if wide {
+            st.wide.insert(key.to_string())
+        } else {
+            st.wide.remove(key)
+        };
+        drop(st);
+        if changed {
+            self.schedule();
+        }
+    }
+
+    /// The ring came to a wide block: say that the arrows move it, since
+    /// nothing on the page does.
+    fn say_side(&self) {
+        let said = {
+            let st = self.st.borrow();
+            side_target(st.focus.as_ref(), &st.wide).map(|key| {
+                let table = st.mirror.iter().any(|r| r.key == key && r.kind == "table");
+                if table {
+                    "Wide table. Left and Right arrows scroll it."
+                } else {
+                    "Wide code. Left and Right arrows scroll it."
+                }
+            })
+        };
+        if let Some(t) = said {
+            self.say(t, false);
+        }
+    }
+
+    /// Left or Right with the ring on a wide block: the block moves.
+    fn side_key(&self, right: bool, big: bool) -> bool {
+        let field = self.ui.get_follow_focused();
+        let poke = {
+            let mut st = self.st.borrow_mut();
+            let Some(key) = side_keys(field, st.focus.as_ref(), &st.wide).map(str::to_string)
+            else {
+                return false;
+            };
+            st.side_poke = st.side_poke.wrapping_add(1);
+            self.ui.set_side_key(key.into());
+            st.side_poke
+        };
+        let step = SIDE_STEP * self.scale.get() * if big { 4.0 } else { 1.0 };
+        self.ui.set_side_by(if right { step } else { -step });
+        self.ui.set_side_poke(poke);
+        true
+    }
+
     fn anchor(&self) -> (f32, f32, f32) {
-        let top = 44.0 * self.scale.get();
+        let top = 48.0 * self.scale.get();
         (24.0, top, top)
     }
 
@@ -3621,8 +4277,31 @@ impl OutputPage {
             return self.menu_key(k);
         }
         if k.alt && !k.ctrl && !k.meta && !k.shift && k.vk == vk::SPACE {
-            self.open_window_menu((8.0, 0.0, 44.0 * self.scale.get()));
+            self.open_window_menu((8.0, 0.0, 48.0 * self.scale.get()));
             return true;
+        }
+        if k.vk == vk::ESC && !k.ctrl && !k.alt && !k.shift {
+            // A confirm card that can be answered: Esc is Skip.
+            let card = {
+                let st = self.st.borrow();
+                st.trail.and_then(|tid| {
+                    st.items
+                        .iter()
+                        .find(|i| i.id == tid)
+                        .and_then(|i| match &i.body {
+                            Body::Trail(t) => t
+                                .card
+                                .as_ref()
+                                .filter(|c| c.settled && !c.answered)
+                                .map(|c| format!("{tid}.card{}", c.seq)),
+                            _ => None,
+                        })
+                })
+            };
+            if let Some(key) = card {
+                self.on_button(&key, "skip", self.anchor());
+                return true;
+            }
         }
         if k.vk == vk::ESC && !k.ctrl && !k.alt {
             // Esc moves focus and never closes or stops anything (U3).
@@ -3644,12 +4323,36 @@ impl OutputPage {
         if k.ctrl || k.alt || k.meta {
             return false;
         }
+        // The ring is on a wide block (code, a table) and the caret is not
+        // in the follow-up field: Left and Right move the block sideways,
+        // Shift for a longer step. Anywhere else the keys are the field's.
+        if matches!(k.vk, vk::LEFT | vk::RIGHT) && self.side_key(k.vk == vk::RIGHT, k.shift) {
+            return true;
+        }
+        // The field at the foot has the keyboard: the keys that edit a
+        // line, and Enter that sends it, are its own.
+        if self.ui.get_follow_focused()
+            && matches!(
+                k.vk,
+                vk::ENTER | vk::SPACE | vk::HOME | vk::END | vk::UP | vk::DOWN
+            )
+        {
+            return false;
+        }
         match k.vk {
             vk::TAB => self.move_focus(k.shift),
             vk::ENTER | vk::SPACE => {
                 let Some((key, id)) = self.st.borrow().focus.clone() else {
                     return false;
                 };
+                if key == TOOL_KEY {
+                    self.on_tool(&id);
+                    return true;
+                }
+                if id == SIDE_ID {
+                    // The block itself: there is nothing to press.
+                    return true;
+                }
                 self.on_button(&key, &id, self.anchor());
                 true
             }
@@ -3688,7 +4391,7 @@ impl OutputPage {
             (0x57, false) => self.close_window(),
             (0x43, true) => self.copy_conversation(),
             (vk::PERIOD, false) => self.stop_here(),
-            (0x52, true) => self.retry_here("", ""),
+            (0x52, true) => self.retry_here(None, "", ""),
             (vk::COMMA, false) => self.send("overlay:open-settings", json!({})),
             (0x48, false) => self.send("overlay:open-history", Value::Null),
             (0x4D, false) => self.send("overlay:minimize", Value::Null),
@@ -3935,7 +4638,7 @@ impl super::Page for OutputPage {
             "stick" => json!(ui.get_stick()),
             "rows" => json!(self.model.row_count()),
             "measure" => json!(ui.get_column_width()),
-            "inputs" => json!(0),
+            "inputs" => json!(i32::from(ui.get_follow_shown())),
             "copyAll" => json!(answer_count(&self.st.borrow()) > 1),
             "target" => json!(ui.get_target()),
             "menu" => self
@@ -4026,5 +4729,389 @@ mod tests {
         assert_eq!(v["items"], json!(2));
         assert_eq!(v["nested"], json!(true));
         assert_eq!(v["table"], json!("left|right"));
+    }
+
+    fn rows_of(items: Vec<Item>) -> Vec<Row> {
+        let mut st = St {
+            items,
+            ..St::default()
+        };
+        build_rows(&mut st, Instant::now())
+    }
+
+    #[test]
+    fn a_streaming_window_grows_in_steps() {
+        // Never under the opening height, then one step at a time.
+        assert_eq!(stepped(120.0, 1.0), OPEN_HEIGHT);
+        assert_eq!(stepped(321.0, 1.0), 384.0);
+        assert_eq!(stepped(384.0, 1.0), 384.0);
+        assert_eq!(stepped(385.0, 1.0), 480.0);
+        // Twenty lines of 22 px ask for three sizes, not twenty.
+        let mut asked: Vec<u32> = (0..20)
+            .map(|n| stepped(330.0 + 22.0 * n as f32, 1.0) as u32)
+            .collect();
+        asked.dedup();
+        assert!(asked.len() <= 6, "{asked:?}");
+        // The steps scale with the text.
+        assert_eq!(stepped(100.0, 1.5), OPEN_HEIGHT * 1.5);
+    }
+
+    #[test]
+    fn the_first_question_is_a_bubble_too() {
+        let rows = rows_of(vec![
+            Item {
+                id: 0,
+                body: Body::User("What is this?".into()),
+            },
+            Item {
+                id: 1,
+                body: Body::Answer(Box::new(Answer {
+                    raw: "It is **a test**.".into(),
+                    ..Answer::default()
+                })),
+            },
+        ]);
+        assert_eq!(rows[0].kind, "user");
+        assert_eq!(rows[0].text, "What is this?");
+        assert_eq!(rows[1].kind, "p");
+        assert_eq!(rows[1].text, "It is a test.");
+        assert!(rows[1].rich.contains("**a test**"), "{}", rows[1].rich);
+    }
+
+    #[test]
+    fn a_stream_holds_back_a_half_written_token_and_shows_its_pulse() {
+        let live = |raw: &str| {
+            rows_of(vec![Item {
+                id: 1,
+                body: Body::Answer(Box::new(Answer {
+                    raw: raw.into(),
+                    busy: true,
+                    ..Answer::default()
+                })),
+            }])
+        };
+        let rows = live("Run **cargo");
+        assert_eq!(rows[0].text, "Run");
+        assert!(rows.iter().all(|r| !r.text.contains('*')));
+        assert_eq!(rows[1].kind, "pulse");
+        let ids: Vec<&str> = rows[2].buttons.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["stop", "copy"]);
+        // Nothing yet: the waiting line, with no pulse under it.
+        let rows = live("");
+        assert_eq!(rows[0].kind, "thinking");
+        assert!(rows.iter().all(|r| r.kind != "pulse"));
+    }
+
+    #[test]
+    fn a_done_answer_keeps_the_rest_in_more() {
+        let rows = rows_of(vec![Item {
+            id: 1,
+            body: Body::Answer(Box::new(Answer {
+                raw: "Done.".into(),
+                retry: true,
+                sent: Some(json!({})),
+                ..Answer::default()
+            })),
+        }]);
+        let meta = rows.iter().find(|r| r.kind == "meta").unwrap();
+        let ids: Vec<&str> = meta.buttons.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["copy", "retry", "more"]);
+        assert_eq!(meta.buttons[2].tip, "More");
+    }
+
+    #[test]
+    fn every_model_says_what_it_costs_once_paid_ones_are_listed() {
+        // Only free models listed: no word, every row would say "free".
+        assert_eq!(cost_note(true, false, "openrouter"), "");
+        assert_eq!(cost_note(true, true, "openrouter"), "free");
+        assert_eq!(cost_note(false, true, "openrouter"), "paid");
+        assert_eq!(cost_note(false, true, "gemini"), "paid");
+        let cli = crate::llm::provider::Provider::ClaudeCli.id();
+        assert_eq!(cost_note(false, true, cli), "your sign-in");
+
+        let cat = json!({ "providers": [
+            { "id": "openrouter", "name": "OpenRouter", "models": [
+                { "id": "a:free", "name": "Llama", "free": true },
+                { "id": "b", "name": "Gemini Flash" },
+            ] },
+        ] });
+        let (rows, ..) = retry_rows(&cat, true, &HashMap::new());
+        let notes: Vec<&str> = rows
+            .iter()
+            .filter(|r| !r.header)
+            .map(|r| r.note.as_str())
+            .collect();
+        assert_eq!(notes, ["free", "paid"]);
+    }
+
+    #[test]
+    fn the_more_menu_lists_what_left_the_row() {
+        let st = St {
+            items: vec![Item {
+                id: 1,
+                body: Body::Answer(Box::new(Answer {
+                    raw: "Done.".into(),
+                    retry: true,
+                    sent: Some(json!({})),
+                    ..Answer::default()
+                })),
+            }],
+            ..St::default()
+        };
+        let model = OutMenuRow {
+            text: "Gemma".into(),
+            ..OutMenuRow::default()
+        };
+        let models = (
+            vec![OutMenuRow::default(), model],
+            vec![Pick::Header, Pick::Retry("p".into(), "m".into())],
+            vec!["Provider".to_string(), "Gemma".to_string()],
+            -1,
+        );
+        let (_, picks, texts, mark) = more_rows(&st, 1, models);
+        assert_eq!(
+            texts,
+            [
+                "Copy as Markdown",
+                "Show what was sent to the AI",
+                "Ask again with another model",
+                "Gemma"
+            ]
+        );
+        assert!(matches!(picks[0], Pick::Act("copy-md", 1)));
+        assert!(matches!(picks[2], Pick::Header));
+        assert!(matches!(&picks[3], Pick::Retry(p, m) if p == "p" && m == "m"));
+        assert_eq!(mark, 0);
+    }
+
+    #[test]
+    fn a_table_is_one_row_with_its_columns_shaped() {
+        let rows = rows_of(vec![Item {
+            id: 1,
+            body: Body::Answer(Box::new(Answer {
+                raw: "| Name | Notes |\n|---|---:|\n| a | some longer words here |".into(),
+                ..Answer::default()
+            })),
+        }]);
+        let t = &rows[0];
+        assert_eq!((t.kind, t.cols), ("table", 2));
+        assert_eq!(t.cells, ["Name", "Notes", "a", "some longer words here"]);
+        assert_eq!(t.aligns, ["", "right"]);
+        assert!(t.weights[1] > t.weights[0]);
+        let least: f32 = t.widths.iter().sum();
+        assert!((t.wide - least - CELL_GAP).abs() < 0.01);
+    }
+
+    #[test]
+    fn retry_turns_the_error_row_into_a_waiting_one() {
+        let fault = |retrying| {
+            rows_of(vec![Item {
+                id: 1,
+                body: Body::Error(Box::new(Fault {
+                    message: "The model is busy.".into(),
+                    question: "q".into(),
+                    retrying,
+                    ..Fault::default()
+                })),
+            }])
+        };
+        let rows = fault(true);
+        assert_eq!(
+            (rows[0].state.as_str(), rows[0].text.as_str()),
+            ("retrying", RETRYING)
+        );
+        assert!(rows[0].buttons.is_empty());
+        // Back as it was when the attempt never started.
+        let rows = fault(false);
+        assert_eq!(rows[0].text, "The model is busy.");
+        assert!(rows[0].buttons.iter().any(|b| b.id == "retry"));
+    }
+
+    #[test]
+    fn a_superseded_stream_shows_its_whole_text() {
+        let mut items = vec![
+            Item {
+                id: 1,
+                body: Body::Answer(Box::new(Answer {
+                    busy: true,
+                    stopping: true,
+                    stage: "Waiting".into(),
+                    raw: "Half a **bo".into(),
+                    ..Answer::default()
+                })),
+            },
+            Item {
+                id: 2,
+                body: Body::Answer(Box::new(Answer {
+                    busy: true,
+                    ..Answer::default()
+                })),
+            },
+        ];
+        end_live(&mut items, 1);
+        // One with no words yet leaves nothing behind.
+        end_live(&mut items, 2);
+        assert_eq!(items.len(), 1);
+        let rows = rows_of(items);
+        // Nothing is held back and nothing pulses once it is over.
+        assert!(rows.iter().all(|r| r.kind != "pulse"));
+        assert!(rows.iter().any(|r| r.text.contains("bo")));
+        let meta = rows.iter().find(|r| r.kind == "meta").unwrap();
+        assert!(meta.buttons.iter().all(|b| b.id != "stop"));
+    }
+
+    fn turn(question: &str, raw: &str, busy: bool) -> Vec<Item> {
+        vec![
+            Item {
+                id: 1,
+                body: Body::User(question.into()),
+            },
+            Item {
+                id: 2,
+                body: Body::Answer(Box::new(Answer {
+                    raw: raw.into(),
+                    busy,
+                    ..Answer::default()
+                })),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_finished_turn_is_shown_from_its_first_row() {
+        // A short question: the turn is shown from its bubble, so the
+        // answer's heading is whole under it.
+        let items = turn(
+            "What does this error mean?",
+            "## The file is missing\n\nMore.",
+            false,
+        );
+        let rows = rows_of(turn(
+            "What does this error mean?",
+            "## The file is missing\n\nMore.",
+            false,
+        ));
+        assert_eq!(landing_row(&items, &rows).as_deref(), Some("1.user"));
+        // A long question would push the answer out of view: the answer's
+        // own first row is the one.
+        let long = "line\n".repeat(ANCHOR_QUESTION_LINES + 1);
+        let items = turn(&long, "## Heading\n\nMore.", false);
+        let rows = rows_of(turn(&long, "## Heading\n\nMore.", false));
+        assert_eq!(landing_row(&items, &rows).as_deref(), Some("2.m0"));
+        // An answer with no question before it (a stored one).
+        let alone: Vec<Item> = turn("q", "Words.", false).into_iter().skip(1).collect();
+        let rows = rows_of(turn("q", "Words.", false).into_iter().skip(1).collect());
+        assert_eq!(landing_row(&alone, &rows).as_deref(), Some("2.m0"));
+    }
+
+    #[test]
+    fn a_streaming_or_failed_turn_keeps_following_its_end() {
+        // Still coming: the page keeps to the bottom.
+        let items = turn("q", "Half", true);
+        let rows = rows_of(turn("q", "Half", true));
+        assert_eq!(landing_row(&items, &rows), None);
+        // The transcript ends in something else (an error row).
+        let mut items = turn("q", "Words.", false);
+        items.push(Item {
+            id: 3,
+            body: Body::Error(Box::default()),
+        });
+        assert_eq!(landing_row(&items, &[]), None);
+        assert_eq!(landing_row(&[], &[]), None);
+    }
+
+    #[test]
+    fn the_streaming_dot_says_writing_until_a_silence() {
+        let live = |stage: &str| {
+            rows_of(vec![Item {
+                id: 1,
+                body: Body::Answer(Box::new(Answer {
+                    raw: "Some words".into(),
+                    stage: stage.into(),
+                    busy: true,
+                    ..Answer::default()
+                })),
+            }])
+        };
+        let pulse = |rows: &[Row]| {
+            rows.iter()
+                .find(|r| r.kind == "pulse")
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(pulse(&live("")), WRITING);
+        assert_eq!(
+            pulse(&live("Waiting for OpenRouter")),
+            "Waiting for OpenRouter"
+        );
+    }
+
+    #[test]
+    fn a_wide_block_is_reached_by_tab_and_takes_the_arrows() {
+        let rows = rows_of(turn(
+            "q",
+            "```\nlet x = 1;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |",
+            false,
+        ));
+        let code = rows.iter().find(|r| r.kind == "code").unwrap().key.clone();
+        let table = rows.iter().find(|r| r.kind == "table").unwrap().key.clone();
+        // Nothing wide: the table is no stop, and the arrows have no block.
+        let none = HashSet::new();
+        assert!(row_stops(&rows, &none).iter().all(|(_, id)| id != SIDE_ID));
+        let on_copy = (code.clone(), "copy-code".to_string());
+        assert_eq!(side_target(Some(&on_copy), &none), None);
+        // Both wide: the table is a stop of its own, in the rows' order,
+        // and the code is reached through its Copy button.
+        let wide: HashSet<String> = [code.clone(), table.clone()].into();
+        let stops = row_stops(&rows, &wide);
+        let at = |k: &str, id: &str| stops.iter().position(|(a, b)| a == k && b == id);
+        assert!(at(&code, "copy-code") < at(&table, SIDE_ID));
+        assert!(at(&table, SIDE_ID).is_some());
+        assert!(at(&code, SIDE_ID).is_none());
+        assert_eq!(side_target(Some(&on_copy), &wide), Some(code.as_str()));
+        let on_table = (table.clone(), SIDE_ID.to_string());
+        assert_eq!(side_target(Some(&on_table), &wide), Some(table.as_str()));
+        assert_eq!(side_target(None, &wide), None);
+        // The caret is in the follow-up field: the arrows are the field's,
+        // though the ring was left on the wide block's Copy.
+        assert_eq!(side_keys(true, Some(&on_copy), &wide), None);
+        assert_eq!(side_keys(true, Some(&on_table), &wide), None);
+        assert_eq!(side_keys(false, Some(&on_copy), &wide), Some(code.as_str()));
+    }
+
+    #[test]
+    fn tab_reaches_the_title_bar_after_the_rows() {
+        assert_eq!(tool_stops(false), ["history", "new", "minimize", "close"]);
+        assert_eq!(tool_stops(true)[0], "copy-all");
+    }
+
+    #[test]
+    fn a_named_other_service_replaces_the_unnamed_arrow() {
+        let fault = |actions: Vec<Value>| {
+            rows_of(vec![Item {
+                id: 1,
+                body: Body::Error(Box::new(Fault {
+                    message: "The model is busy.".into(),
+                    question: "q".into(),
+                    actions,
+                    ..Fault::default()
+                })),
+            }])
+        };
+        let retry = json!({ "id": "retry", "label": "Retry" });
+        let hop = json!({ "id": "hop", "label": "Use Claude Code" });
+        let copy = json!({ "id": "copy-details", "label": "Copy error details" });
+        let ids = |rows: &[Row]| -> Vec<String> {
+            rows[0].buttons.iter().map(|b| b.id.clone()).collect()
+        };
+        let plain = fault(vec![retry.clone(), copy.clone()]);
+        assert!(ids(&plain).contains(&"retry-more".to_string()));
+        let hopping = fault(vec![retry, hop, copy]);
+        assert!(!ids(&hopping).contains(&"retry-more".to_string()));
+        assert!(hopping[0]
+            .buttons
+            .iter()
+            .any(|b| b.text == "Copy error details"));
     }
 }

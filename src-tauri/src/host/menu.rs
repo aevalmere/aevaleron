@@ -1,5 +1,8 @@
 //! Right-click menus inside the windows (main.js contextMenu, SPEC-v2 4.5):
-//! an answer (Copy, Do it) and a trail row (Copy step, Retry from here). The
+//! an answer (Copy, Do it; Copy as Markdown too when the page sends the
+//! markdown its words came from) and a trail row (Copy step, Retry from
+//! here). The answer window draws these items in its own menu and hands the
+//! chosen one back through `pick`. The
 //! pages ask for the edit menu on a text field and Copy / Select all on a
 //! selection (main.js attachContextMenu, WIN-14).
 //!
@@ -56,6 +59,12 @@ fn items_for(p: &Value) -> Vec<(&'static str, Action)> {
         Some("answer") => {
             let question = text_of(&p["question"]);
             items.push(("Copy", Action::Copy(text.clone())));
+            // `text` is the answer as the page shows it. A page that also
+            // holds the markdown offers that as its own item.
+            let markdown = text_of(&p["markdown"]);
+            if !markdown.is_empty() {
+                items.push(("Copy as Markdown", Action::Copy(markdown)));
+            }
             items.push((
                 "Do it",
                 Action::DoIt {
@@ -91,6 +100,15 @@ fn items_for(p: &Value) -> Vec<(&'static str, Action)> {
 /// The labels one right-click would show (smoke `contextMenus`).
 pub fn item_labels(p: &Value) -> Vec<&'static str> {
     items_for(p).into_iter().map(|(label, _)| label).collect()
+}
+
+/// Does what the item `label` of this right-click does: for a page that
+/// drew the items itself (the answer window's own menu).
+pub fn pick(p: &Value, label: &str) {
+    let action = items_for(p).into_iter().find(|(l, _)| *l == label);
+    if let Some((_, a)) = action {
+        run(a);
+    }
 }
 
 /// main.js attachContextMenu, by Electron role (`-` is a separator): a
@@ -273,6 +291,16 @@ mod tests {
             items_for(&json!({ "kind": "row", "text": "Typed", "ended": false, "task": "t" }));
         assert_eq!(open.len(), 1);
         assert!(items_for(&json!({ "kind": "other" })).is_empty());
+    }
+
+    #[test]
+    fn an_answer_with_its_markdown_offers_both_copies() {
+        let p = json!({ "kind": "answer", "text": "Bold words", "markdown": "**Bold** words" });
+        let items = items_for(&p);
+        let labels: Vec<&str> = items.iter().map(|(l, _)| *l).collect();
+        assert_eq!(labels, ["Copy", "Copy as Markdown", "Do it"]);
+        assert!(matches!(&items[0].1, Action::Copy(t) if t == "Bold words"));
+        assert!(matches!(&items[1].1, Action::Copy(t) if t == "**Bold** words"));
     }
 
     #[test]

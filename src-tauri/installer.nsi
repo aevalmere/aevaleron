@@ -120,12 +120,33 @@ Var DeleteAppDataCheckboxState
   ${EndIf}
 !macroend
 
-; Closes a running copy so its exe can be replaced, then waits (up to 10 s)
-; until the file opens for writing. Only the app itself is killed, not its
-; tree: the updater starts this installer from the app.
+; Closes a running copy so its exe can be replaced, then waits (up to 15 s)
+; until the file opens for writing.
+;
+; 1. The app is asked to close over its own pipe (agents/mod.rs "quit"), so
+;    it saves what it has and puts back a lid setting it was holding. A copy
+;    too old to know the request answers that it does not, and one that is
+;    not running has no pipe.
+; 2. If the exe is still in use (at once when nobody could be asked, after
+;    5 s when somebody was), only processes whose image is this install's
+;    exe are ended. Killing by name would also end a copy installed
+;    somewhere else. The path goes through an environment variable, so no
+;    character in it is read as script.
+; 3. If that did not free it either, by name, as before: the install must
+;    not fail on a locked file.
+; Only the app itself is ended, not its tree: the updater starts this
+; installer from the app.
 !macro CloseRunningApp
-  nsExec::Exec 'taskkill /F /IM ${MAINBINARY}'
-  Pop $0
+  ReadEnvStr $2 USERNAME
+  System::Call 'user32::CharLowerW(w r2 r2)'
+  StrCpy $3 0
+  ClearErrors
+  FileOpen $0 "\\.\pipe\aevaleron.agents.$2.cmd" a
+  ${IfNot} ${Errors}
+    FileWrite $0 '{"cmd":"agent","action":"quit"}'
+    FileClose $0
+    StrCpy $3 1
+  ${EndIf}
   ${If} ${FileExists} "$INSTDIR\${MAINBINARY}"
     StrCpy $1 0
     ${Do}
@@ -136,7 +157,18 @@ Var DeleteAppDataCheckboxState
         ${Break}
       ${EndIf}
       IntOp $1 $1 + 1
-      ${If} $1 > 40
+      ${If} $3 = 0
+      ${OrIf} $1 = 20
+        StrCpy $3 1
+        System::Call 'kernel32::SetEnvironmentVariableW(w "AEVAL_CLOSE_EXE", w "$INSTDIR\${MAINBINARY}")'
+        nsExec::Exec `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Process | Where-Object { $$_.Path -eq $$env:AEVAL_CLOSE_EXE } | Stop-Process -Force"`
+        Pop $0
+      ${EndIf}
+      ${If} $1 = 40
+        nsExec::Exec 'taskkill /F /IM ${MAINBINARY}'
+        Pop $0
+      ${EndIf}
+      ${If} $1 > 60
         ${Break}
       ${EndIf}
       Sleep 250
@@ -398,6 +430,26 @@ FunctionEnd
 
 Section Uninstall
   !insertmacro CloseRunningApp
+
+  ; While the exe is still there: it takes its hooks out of each coding
+  ; agent's config and its section out of ~/.claude/CLAUDE.md, and puts back
+  ; a lid setting it was holding (agents/uninstall.rs). Not for an update,
+  ; which keeps all of that. It ends by itself; 20 seconds is the most it
+  ; is given.
+  ${If} $UpdateMode <> 1
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARY}"
+    nsExec::Exec /TIMEOUT=20000 '"$INSTDIR\${MAINBINARY}" --uninstall-agents'
+    Pop $0
+    ; "0" when everything was undone; another number, "timeout" or "error"
+    ; when something was not. Then the agents' settings may still run an
+    ; exe that is about to be deleted, and the person is told where to look.
+    ; (rust.yml's installer-script job runs this section with a stand-in
+    ; exe: for an update, after a clean undo, a failed one and one that
+    ; hangs.)
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Aevaleron could not take all of its hooks out of your coding agents' settings.$\r$\n$\r$\nAfter this, look in these files for lines that run Aevaleron.exe --hook and remove them:$\r$\n$\r$\n$PROFILE\.claude\settings.json$\r$\n$PROFILE\.codex\hooks.json$\r$\n$PROFILE\.gemini\settings.json$\r$\n$PROFILE\.cursor\hooks.json$\r$\n$PROFILE\.codeium\windsurf\hooks.json$\r$\n$PROFILE\.copilot\hooks\aevaleron.json$\r$\n$PROFILE\.config\opencode\plugins\aevaleron.js$\r$\n$\r$\nand for the Aevaleron section in $PROFILE\.claude\CLAUDE.md. A copy of each file from before Aevaleron changed it is beside it, ending in .aevaleron.bak." /SD IDOK
+    ${EndIf}
+  ${EndIf}
 
   Delete "$INSTDIR\${MAINBINARY}"
   Delete "$INSTDIR\desktop\desktop-*.dll"

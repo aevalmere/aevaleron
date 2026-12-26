@@ -33,6 +33,15 @@ slint = { version = "1.19", default-features = false, features = [
   "renderer-software",
   "software-renderer-systemfonts",
 ] }
+# The pages are compiled with EmbedFiles so they keep their accessible-*
+# properties (build.rs, src/a11y). The fluent style's icons are then files
+# in the exe, decoded when drawn: the generated code calls
+# load_image_from_embedded_data, which exists only with image-decoders,
+# and the icons are SVG.
+i-slint-core = { version = "=1.19.0", default-features = false, features = [
+  "image-decoders",
+  "svg",
+] }
 tray-icon = "0.26"
 global-hotkey = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -61,6 +70,14 @@ png = "0.17"
 raw-window-handle = "0.6"
 # ---- end ----
 
+# ---- lane: a11y ----
+# The UI Automation provider (src/a11y/provider.rs) is a COM object made
+# with windows' #[implement], whose expansion names the windows_core crate
+# by its own name. Same version as the windows crate below, so there is one
+# IUnknownImpl.
+windows-core = "0.62"
+# ---- end ----
+
 # ---- lane: capture ----
 fast_image_resize = "5"
 jpeg-decoder = { version = "0.3", default-features = false }
@@ -86,6 +103,16 @@ reqwest = { version = "0.12", default-features = false, features = [
 # ---- end ----
 
 # ---- lane: agent ----
+# ---- end ----
+
+# ---- lane: glass ----
+# The liquid glass engine (glass/): pure Rust, no OS calls. It draws one
+# surface's picture from a grab of what is behind the window.
+aeval-glass = { path = "glass" }
+# The window pixel and the call that draws a frame (raster/): the software
+# renderer's inner loops compile in the crate that names the pixel, and
+# this one builds at opt-level 3 (see the profiles below).
+aeval-raster = { path = "raster" }
 # ---- end ----
 
 # ---- lane: voice ----
@@ -203,4 +230,23 @@ strip = true
 
 # capture: BGRA resizing is the backdrop's hot loop (B-030).
 [profile.release.package.fast_image_resize]
+opt-level = 3
+
+# glass: a plate is per-pixel arithmetic on the UI's critical path, so the
+# engine builds at full speed in every profile, tests and debug runs too.
+[profile.dev.package.aeval-glass]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+
+[profile.release.package.aeval-glass]
+opt-level = 3
+
+# raster: the renderer's per-pixel loops, generic over our pixel, are
+# compiled in this crate. Full speed in every profile; the checks stay on
+# in dev builds.
+[profile.dev.package.aeval-raster]
+opt-level = 3
+
+[profile.release.package.aeval-raster]
 opt-level = 3

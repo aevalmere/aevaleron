@@ -317,13 +317,9 @@ pub async fn ensure(
     got.map(|()| file)
 }
 
-fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .use_rustls_tls()
-        .user_agent(concat!("Aevaleron/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| DOWNLOAD_FAILED.to_string())
+/// The app's shared client (shell/http.rs), not one built per download.
+fn client() -> reqwest::Client {
+    crate::shell::http::client()
 }
 
 async fn download(
@@ -341,7 +337,7 @@ async fn download(
     };
     let (repo, rev, name) = (spec.repo, spec.rev, spec.file);
     let url = format!("{SOURCE}/{repo}/resolve/{rev}/{name}");
-    let resp = client()?
+    let resp = client()
         .get(&url)
         .send()
         .await

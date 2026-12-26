@@ -13,8 +13,8 @@
 //! Tauri has no forward flag, so while the window ignores the mouse a 60 Hz
 //! cursor poll replays mousemove into the page (ARCHITECTURE D10).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -43,8 +43,7 @@ const NEEDS_BAR: &str = "bar";
 const BAR_TARGET: &str = "#pill, #query-input";
 const BAR_SCOPE: &str = "#pill, #panel";
 const TOKEN_MESSAGE: &str = "This shows what Enter will do: answer, or do it for you. \
-                             Aevaleron decides from what you type, and anything risky a task \
-                             wants to do is checked first; Esc stops it.";
+                             Risky steps ask first. Esc stops a task.";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Button {
@@ -95,7 +94,7 @@ pub fn walkthrough(k: &Chords<'_>) -> Vec<Step> {
         Step {
             card: true,
             needs: NEEDS_NO_KEY.into(),
-            message: "To get answers, connect an AI provider. OpenRouter has free models.".into(),
+            message: "To get answers, connect an AI service. OpenRouter has free models.".into(),
             advance_on: "key-saved".into(),
             buttons: vec![
                 button("connect", "Connect", true),
@@ -325,6 +324,8 @@ fn create_window(display: &screen::Display) {
         if !flags::is_visible(raw) {
             win::show_inactive(raw);
         }
+        // Its thread ended with the last sequence.
+        start_forwarding();
         return;
     }
     let Some(app) = app() else { return };
@@ -504,12 +505,25 @@ fn watchdog_due(quiet: Duration, at: Option<(f64, f64)>, bubble: Option<Rect>) -
     }
 }
 
-/// One thread for the life of the app, idle between sessions.
+/// Whether the forwarding thread is running.
+static FORWARDING: AtomicBool = AtomicBool::new(false);
+
+/// One thread while a tour or the agent's pointer is on screen. It ends
+/// with the sequence (it used to wake four times a second until quit once
+/// a tour had run) and the next sequence starts it again.
 fn start_forwarding() {
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
+    if !FORWARDING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(forward_loop);
-    });
+    }
+}
+
+/// The thread found nothing to do. True when it should end. The flag goes
+/// down first and the session is looked at again after, so a sequence that
+/// began in between (and found the flag still up) is not left without a
+/// thread: one of the two always sees the other.
+fn forwarding_done(running: &AtomicBool, session: impl Fn() -> bool) -> bool {
+    running.store(false, Ordering::SeqCst);
+    !(session() && !running.swap(true, Ordering::SeqCst))
 }
 
 /// Replays the pointer into the page while the window ignores the mouse, and
@@ -524,7 +538,11 @@ fn forward_loop() {
             FORWARD_IDLE_MS
         };
         std::thread::sleep(Duration::from_millis(nap));
-        if window().filter(|_| is_active()).is_none() {
+        let session = || window().filter(|_| is_active()).is_some();
+        if !session() {
+            if forwarding_done(&FORWARDING, session) {
+                return;
+            }
             last = None;
             inside = false;
             continue;
@@ -962,7 +980,47 @@ pub fn set_click_through(ignore: bool) {
             s.ignoring = ignore;
             s.heard = Some(Instant::now());
         });
-        win::set_mouse_through(capture::hwnd_of(&w), ignore);
+        pass_mouse(capture::hwnd_of(&w), ignore);
+    }
+}
+
+/// The extended style with the mouse let through or taken back. Only the
+/// TRANSPARENT bit moves: these windows draw with per-pixel alpha, which
+/// needs LAYERED for as long as they live, so it is never cleared here
+/// (`desktop::win::set_mouse_through` clears both, from the days a page
+/// that took the mouse was an ordinary window).
+fn pass_style(ex: isize, through: bool) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+    let bit = WS_EX_TRANSPARENT as isize;
+    if through {
+        ex | bit
+    } else {
+        ex & !bit
+    }
+}
+
+/// Lets the mouse through a see-through window, or takes it back, for the
+/// pointer's window. With the mouse taken back, pixels with nothing drawn
+/// still pass clicks to what is under them.
+pub(crate) fn pass_mouse(raw: isize, through: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
+    };
+    if raw == 0 {
+        return;
+    }
+    // The shell's shadow watch moves the same bit (shell/platform.rs): it
+    // must know when this window's is ours, or it clears it when the
+    // pointer leaves the card's shadow.
+    crate::shell::platform::note_through(raw, through);
+    // SAFETY: a style query and change on a window handle; a stale handle
+    // makes both calls fail and nothing else.
+    unsafe {
+        let ex = GetWindowLongPtrW(raw as _, GWL_EXSTYLE);
+        let next = pass_style(ex, through);
+        if next != ex {
+            SetWindowLongPtrW(raw as _, GWL_EXSTYLE, next);
+        }
     }
 }
 
@@ -1049,6 +1107,15 @@ fn broadcast_watch_cleared() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn taking_the_mouse_back_keeps_the_window_layered() {
+        // Tool window, no-activate, topmost, layered.
+        let layered = 0x0808_0088;
+        assert_eq!(pass_style(layered, true), 0x0808_00a8);
+        assert_eq!(pass_style(0x0808_00a8, false), layered);
+        assert_eq!(pass_style(layered, false), layered);
+    }
+
     fn tour(chord: &str) -> Vec<Step> {
         walkthrough(&Chords {
             capture_query: chord,
@@ -1098,6 +1165,20 @@ mod tests {
         // create_window clears it: the timer and the page both find nothing.
         let mut taken: Option<u64> = None;
         assert!(!claim_away(&mut taken, 5));
+    }
+
+    #[test]
+    fn the_forwarding_thread_ends_with_the_sequence() {
+        // Nothing on screen: the thread ends and the flag is down, so the
+        // next sequence starts a new one.
+        let running = AtomicBool::new(true);
+        assert!(forwarding_done(&running, || false));
+        assert!(!running.load(Ordering::SeqCst));
+        // A sequence began while it was deciding, and saw the flag still
+        // up: this thread stays for it.
+        let running = AtomicBool::new(true);
+        assert!(!forwarding_done(&running, || true));
+        assert!(running.load(Ordering::SeqCst));
     }
 
     #[test]

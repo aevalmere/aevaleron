@@ -10,25 +10,28 @@ use serde_json::Value;
 
 use crate::shell::{async_runtime, AppHandle, Manager};
 
-/// The call itself; resolves to the channel's answer.
+/// One call, run where it is awaited: the window is looked up and the
+/// channel answered through `ipc::invoke`.
+async fn run(label: String, channel: String, payload: Value) -> Result<Value, String> {
+    let Some(w) = AppHandle::get().get_webview_window(&label) else {
+        return Err(format!("no window {label}"));
+    };
+    let payload = if payload.is_null() {
+        None
+    } else {
+        Some(payload)
+    };
+    crate::ipc::invoke(w, channel, payload).await
+}
+
+/// The call itself, started on the async runtime; resolves to the
+/// channel's answer.
 pub fn invoke(
     label: &str,
     channel: &str,
     payload: Value,
 ) -> impl Future<Output = Result<Value, String>> + 'static {
-    let label = label.to_string();
-    let channel = channel.to_string();
-    let job = async_runtime::spawn(async move {
-        let Some(w) = AppHandle::get().get_webview_window(&label) else {
-            return Err(format!("no window {label}"));
-        };
-        let payload = if payload.is_null() {
-            None
-        } else {
-            Some(payload)
-        };
-        crate::ipc::invoke(w, channel, payload).await
-    });
+    let job = async_runtime::spawn(run(label.to_string(), channel.to_string(), payload));
     async move {
         match job.await {
             Ok(r) => r,
@@ -50,10 +53,11 @@ pub fn call(
     });
 }
 
-/// Calls `channel` and forgets the answer.
+/// Calls `channel` and forgets the answer: one task, not a task that
+/// waits on another (`bar:ready` and every other one-way call go this way).
 pub fn send(label: &str, channel: &str, payload: Value) {
-    let fut = invoke(label, channel, payload);
+    let job = run(label.to_string(), channel.to_string(), payload);
     async_runtime::spawn(async move {
-        let _ = fut.await;
+        let _ = job.await;
     });
 }

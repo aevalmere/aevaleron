@@ -9,6 +9,8 @@
 //! `on_event` on the UI thread, in order, with no serialisation to text.
 
 mod builder;
+pub mod http;
+pub mod marks;
 pub mod platform;
 pub mod sys;
 

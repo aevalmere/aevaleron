@@ -153,6 +153,17 @@ pub const INVOKE_CHANNELS: &[&str] = &[
     "agents:get",
     "agents:set",
     "agents:test",
+    "agents:apps",
+    "agents:watch",
+    "agents:time",
+    "agents:time-reset",
+    "agents:release",
+    "agents:cancel",
+    "agents:awake",
+    "agents:chime",
+    "agents:takeover-status",
+    "agents:takeover",
+    "agents:takeover-undo",
     // end agents lane
     // region-text lane
     "region:note-ready",
@@ -307,6 +318,8 @@ const AGENTS: &[Caller] = &[Caller::Settings, Caller::Agents];
 const NOTE: &[Caller] = &[Caller::Note];
 // private apps lane: Settings' Private apps section, and no other window.
 const PRIVACY: &[Caller] = &[Caller::Settings];
+// agents lane: the channels of the Coding agents page in Settings.
+const SETTINGS_ONLY: &[Caller] = &[Caller::Settings];
 
 /// Channels whose callers differ from their prefix's row. A table, not
 /// match arms, so `every_invoke_channel_has_a_route` never takes a rule
@@ -341,6 +354,20 @@ const EXCEPTIONS: &[(&str, &[Caller])] = &[
     ("skills:open-folder", APP),
     // region-text lane: from the confirmation only, not the bar or picker.
     ("region:note-ready", NOTE),
+    // agents lane: what only Settings does. The card page has no business
+    // with the watched apps, the time worked, a hold, or replacing
+    // Aevalsistant.
+    ("agents:apps", SETTINGS_ONLY),
+    ("agents:watch", SETTINGS_ONLY),
+    ("agents:time", SETTINGS_ONLY),
+    ("agents:time-reset", SETTINGS_ONLY),
+    ("agents:release", SETTINGS_ONLY),
+    ("agents:cancel", SETTINGS_ONLY),
+    ("agents:awake", SETTINGS_ONLY),
+    ("agents:chime", SETTINGS_ONLY),
+    ("agents:takeover-status", SETTINGS_ONLY),
+    ("agents:takeover", SETTINGS_ONLY),
+    ("agents:takeover-undo", SETTINGS_ONLY),
 ];
 
 /// B-089: the windows that may call `channel`; None for a channel with no
@@ -422,6 +449,19 @@ pub fn first_request(channel: &str, p: &Value) -> bool {
         "agent:start" => !p_str(p, "task").trim().is_empty(),
         _ => false,
     }
+}
+
+/// A task that started, whoever asked for it: what the bar is told
+/// (`agent:begin`), as the host tells the task's own window. Words the bar
+/// still holds for that task leave its field then: the ones it gave back
+/// when the start was slow, or the same words started from an answer's
+/// "Do it". None for anything that did not start a task.
+fn begun(channel: &str, p: &Value, answer: &Result<Value, String>) -> Option<Value> {
+    let started = matches!(answer, Ok(v) if v["status"] == "started");
+    let task = p_str(p, "task");
+    // The const, as in `authorize`: the route scan reads a quoted channel
+    // beside `==` as a route.
+    (channel == RETRY && started && !task.trim().is_empty()).then(|| json!({ "task": task }))
 }
 
 /// Which windows have called through the bridge, and with which channels.
@@ -519,6 +559,9 @@ async fn dispatch(window: &WebviewWindow, channel: &str, payload: Value) -> Resu
         return r;
     }
     if let Some(r) = crate::host::agent::route(&app, channel, &payload).await {
+        if let Some(begin) = begun(channel, &payload, &r) {
+            windows::emit(&app, windows::OVERLAY, "agent:begin", begin);
+        }
         return r;
     }
     // voice lane
@@ -814,6 +857,11 @@ async fn route(
             for row in &mut rows {
                 let entry = hist.entry(row["id"].as_str().unwrap_or_default());
                 row["question"] = json!(entry.as_ref().map_or_else(String::new, first_question));
+                // The reply's first line without its markdown, so the page
+                // need not work it out for every row.
+                row["preview"] = json!(crate::ui::markdown::preview(
+                    row["reply"].as_str().unwrap_or_default()
+                ));
             }
             return Ok(history_list(rows, s.get_save_history()));
         }
@@ -1406,6 +1454,31 @@ mod tests {
         ));
         assert!(!first_request("agent:start", &json!({})));
         assert!(!first_request("bar:history", &json!({})));
+    }
+
+    #[test]
+    fn a_started_task_is_told_to_the_bar() {
+        let task = json!({ "task": "rename these files" });
+        let started = Ok(json!({ "status": "started", "runId": 3 }));
+        assert_eq!(
+            begun("agent:start", &task, &started),
+            Some(json!({ "task": "rename these files" }))
+        );
+        // Not started, refused, or no words: the bar keeps what it holds.
+        for status in ["busy", "needs-key", "consent", "offline", "empty"] {
+            let answer = Ok(json!({ "status": status }));
+            assert_eq!(begun("agent:start", &task, &answer), None, "{status}");
+        }
+        assert_eq!(begun("agent:start", &task, &Err("no".into())), None);
+        assert_eq!(
+            begun("agent:start", &json!({ "task": " " }), &started),
+            None
+        );
+        // Only the call that starts a task.
+        assert_eq!(begun("agent:stop", &task, &started), None);
+        assert_eq!(begun("query:submit", &task, &started), None);
+        // The bar listens for it (the page's own list of events).
+        assert!(LISTEN_CHANNELS.contains(&"agent:begin"));
     }
 
     #[test]

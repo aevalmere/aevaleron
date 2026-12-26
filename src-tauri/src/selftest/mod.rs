@@ -79,6 +79,7 @@ pub mod input;
 pub mod notepad;
 pub mod probes;
 mod report;
+mod shots;
 
 use std::any::Any;
 use std::fmt::Display;

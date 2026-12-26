@@ -54,9 +54,19 @@ pub fn mark_start() {
 /// mirrors it on the bus for the smoke run. An output window whose page has
 /// not said hello yet gets it on hello instead (B-019).
 pub fn emit(app: &AppHandle, label: &str, channel: &str, payload: Value) {
+    if also_to_bar(label, channel) {
+        send_now(app, OVERLAY, channel, payload.clone());
+    }
     if let Some(payload) = hold_if_unready(label, channel, payload) {
         send_now(app, label, channel, payload);
     }
+}
+
+/// A task beginning in its own window is news for the bar as well: it is
+/// what the bar's "Starting" waits for, and it clears words the bar gave
+/// back when the start took too long.
+fn also_to_bar(label: &str, channel: &str) -> bool {
+    channel == "agent:begin" && label != OVERLAY
 }
 
 /// Sends at once, even to a window whose events are held.
@@ -369,9 +379,17 @@ fn pill_rect() -> Rect {
     layout::pill_bounds(bar_area(), &anchor())
 }
 
-fn input_rect(height: f64) -> Rect {
+/// The open bar's stage: the fixed column its window covers (with the
+/// shadow's margin round it), placed by the stored position.
+fn bar_stage() -> layout::BarStage {
     let w = store::get().get_input_width() as f64;
-    layout::input_bounds(bar_area(), &anchor(), w, height, text_scale::scale())
+    layout::bar_stage(bar_area(), &anchor(), w, text_scale::scale())
+}
+
+/// The part of the stage the open bar covers when it is `height` tall.
+fn input_rect(height: f64) -> Rect {
+    let stage = bar_stage();
+    layout::bar_covered(stage.column, stage.flip, height)
 }
 
 /// Whether the bar's window (the open bar or its button) is on screen.
@@ -379,11 +397,26 @@ pub fn bar_on_screen(app: &AppHandle) -> bool {
     hwnd(app, OVERLAY).is_some_and(flags::is_visible)
 }
 
-/// The bar's glass rect as it is now, or where it would be.
+/// The bar's glass rect as it is now, or where it would be. Open, that is
+/// the part of its stage the capsule and tray cover (the page says how
+/// tall, `overlay:resize`), not the whole window: an answer window docks
+/// against what is drawn.
 pub fn bar_rect(app: &AppHandle) -> Rect {
+    let (mode, height) = {
+        let st = shared(app);
+        let s = st.lock();
+        (s.mode, s.input_height)
+    };
     match hwnd(app, OVERLAY) {
-        Some(h) if flags::is_visible(h) => motion::glass(h),
-        _ => input_rect(shared(app).lock().input_height),
+        Some(h) if flags::is_visible(h) => {
+            let glass = motion::glass(h);
+            if mode == Mode::Panel {
+                layout::bar_covered(glass, bar_stage().flip, height)
+            } else {
+                glass
+            }
+        }
+        _ => input_rect(height),
     }
 }
 
@@ -397,6 +430,24 @@ pub fn bar_rect(app: &AppHandle) -> Rect {
 /// Everything slow or locking (the hooks, the store, the area, the network
 /// check) is read before the shared lock, which is held only to copy.
 pub fn overlay_state(app: &AppHandle, for_label: Option<&str>) -> Value {
+    let base = overlay_base(app);
+    match for_label {
+        Some(l) => overlay_own(app, &base, l),
+        None => base.v,
+    }
+}
+
+/// What every window's `overlay:state` shares, read once per send: the
+/// store, the displays, the hooks and the network check are not read again
+/// for each answer window.
+struct StateBase {
+    v: Value,
+    /// B-027: what fits in a window's glass under the title bar.
+    room: f64,
+    stage: layout::BarStage,
+}
+
+fn overlay_base(app: &AppHandle) -> StateBase {
     crate::state::refresh(app);
     let extra = shared(app).call_value(app, |h| h.overlay_extra.as_ref());
     let store = store::get();
@@ -418,8 +469,11 @@ pub fn overlay_state(app: &AppHandle, for_label: Option<&str>) -> Value {
     let keys = store.provider_keys_present();
     let button = store.get_show_button();
     let height = shared(app).lock().input_height;
-    let pb = pill_rect();
-    let ib = input_rect(height);
+    let anchor = Anchor::from_value(&input_anchor);
+    let pb = layout::pill_bounds(wa, &anchor);
+    let stage = layout::bar_stage(wa, &anchor, input_width as f64, text_scale::scale());
+    let ib = layout::bar_covered(stage.column, stage.flip, height);
+    let room = layout::output_max_height(wa);
     let st = shared(app);
     let s = st.lock();
     let focused = s.focused_output.clone();
@@ -435,11 +489,6 @@ pub fn overlay_state(app: &AppHandle, for_label: Option<&str>) -> Value {
         })
         .map(|(w, h)| json!({ "width": w, "height": h }))
         .unwrap_or(Value::Null);
-    let own = for_label.and_then(|l| s.outputs.get(l));
-    let fixed = own.map(|o| o.user_height > 0.0).unwrap_or(false);
-    // B-027: what fits in this window's glass under the title bar.
-    let room = layout::output_max_height(wa);
-    let chat_max = own.and_then(|o| o.rect).map_or(room, |r| r.height) - 56.0;
     let pill_state = if s.agent.running {
         "agent"
     } else if s.busy {
@@ -466,8 +515,8 @@ pub fn overlay_state(app: &AppHandle, for_label: Option<&str>) -> Value {
         "pillState": pill_state,
         "inputWidth": input_width,
         "outputWidth": output_width,
-        "outputFixedHeight": fixed,
-        "chatMax": chat_max,
+        "outputFixedHeight": false,
+        "chatMax": room - 56.0,
         "region": region,
         "busy": s.busy,
         "agent": agent,
@@ -480,6 +529,10 @@ pub fn overlay_state(app: &AppHandle, for_label: Option<&str>) -> Value {
         "keys": keys,
         "outputs": s.outputs.values().filter(|o| o.active).count(),
         "button": button,
+        // The bar's stage: the clear margin round its glass, and whether
+        // the tray opens over the capsule (no room under it).
+        "stageMargin": layout::BAR_MARGIN,
+        "barFlip": stage.flip,
     });
     drop(s);
     v["target"] = target;
@@ -489,20 +542,43 @@ pub fn overlay_state(app: &AppHandle, for_label: Option<&str>) -> Value {
             base.insert(k, val);
         }
     }
-    if let Some(l) = for_label {
-        v["label"] = json!(l);
-        v["focused"] = json!(focused.as_deref() == Some(l));
-    }
+    StateBase { v, room, stage }
+}
+
+/// The shared state with one output window's own fields: its `label`,
+/// whether it has the focus, `outputFixedHeight` and `chatMax`.
+fn overlay_own(app: &AppHandle, base: &StateBase, label: &str) -> Value {
+    let (fixed, chat_max, focused) = {
+        let st = shared(app);
+        let s = st.lock();
+        let own = s.outputs.get(label);
+        (
+            own.map(|o| o.user_height > 0.0).unwrap_or(false),
+            own.and_then(|o| o.rect).map_or(base.room, |r| r.height) - 56.0,
+            s.focused_output.as_deref() == Some(label),
+        )
+    };
+    let mut v = base.v.clone();
+    v["outputFixedHeight"] = json!(fixed);
+    v["chatMax"] = json!(chat_max);
+    v["label"] = json!(label);
+    v["focused"] = json!(focused);
     v
 }
 
 /// Sends `overlay:state` to the overlay and every output window, and
 /// `output:meta` to the outputs whose meta changed.
 pub fn send_overlay_state(app: &AppHandle) {
-    emit(app, OVERLAY, "overlay:state", overlay_state(app, None));
+    let base = overlay_base(app);
+    emit(app, OVERLAY, "overlay:state", base.v.clone());
+    send_output_states(app, &base);
+}
+
+/// The answer windows' share of a state send.
+fn send_output_states(app: &AppHandle, base: &StateBase) {
     let labels: Vec<String> = shared(app).lock().outputs.keys().cloned().collect();
     for l in labels {
-        emit(app, &l, "overlay:state", overlay_state(app, Some(&l)));
+        emit(app, &l, "overlay:state", overlay_own(app, base, &l));
     }
     outputs::send_meta(app);
 }
@@ -513,17 +589,29 @@ pub fn send_overlay_state(app: &AppHandle) {
 pub fn boot(app: &AppHandle) -> crate::shell::Result<()> {
     screen::latch_active();
     create_overlay(app)?;
-    outputs::create_spare(app)?;
+    // The warm answer window builds a whole page, and nobody can ask for it
+    // before the tray icon and the shortcuts exist: it is queued, so setup
+    // reaches those first. The loop runs its queued tasks before it reads
+    // any message, so no question can arrive ahead of the spare.
+    let a = app.clone();
+    crate::shell::platform::post(Box::new(move || {
+        crate::crash::guard("spare", || {
+            let _ = outputs::create_spare(&a);
+        });
+    }))?;
     text_scale::start_watch(app);
     Ok(())
 }
 
 /// The overlay window as the orb, hidden until its page loads.
 fn create_overlay(app: &AppHandle) -> crate::shell::Result<()> {
+    // The bar's window is its glass plus a clear margin on every side, in
+    // every mode: the plate's shadow is drawn there (L1's glass), and the
+    // window manager goes on speaking the glass rect.
     let glass = pill_rect();
-    let outer = stage::inflate(glass, stage::MARGIN);
+    let outer = stage::inflate(glass, layout::BAR_MARGIN);
     let meta = Meta {
-        margin: stage::MARGIN,
+        margin: layout::BAR_MARGIN,
         resize: Resize::None,
         min: layout::PILL,
         max: layout::PILL,
@@ -539,17 +627,8 @@ fn create_overlay(app: &AppHandle) -> crate::shell::Result<()> {
     Ok(())
 }
 
-/// LIFE-19: every 4 s, every visible window back on top.
-pub fn start_keep_on_top(app: &AppHandle) {
-    let app = app.clone();
-    crate::shell::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            keep_on_top(&app);
-        }
-    });
-}
-
+/// LIFE-19: every visible window back on top (lib.rs runs it on a UI timer
+/// while a window is shown).
 pub fn keep_on_top(app: &AppHandle) {
     for (label, _) in app.webview_windows() {
         let keep = label == OVERLAY
@@ -598,17 +677,22 @@ fn set_input_bounds(app: &AppHandle, r: Rect) {
     apply_input_limits(app);
 }
 
-/// The rect the bar's glass belongs on in its current mode.
+/// The rect the bar's glass belongs on in its current mode: the whole
+/// stage while it is open, the button otherwise.
 fn bar_home(app: &AppHandle) -> Rect {
-    let (mode, height) = {
-        let st = shared(app);
-        let s = st.lock();
-        (s.mode, s.input_height)
-    };
-    if mode == Mode::Panel {
-        input_rect(height)
+    if shared(app).lock().mode == Mode::Panel {
+        bar_stage().column
     } else {
         pill_rect()
+    }
+}
+
+/// The open bar's stage may have changed size (the text size did): the
+/// window goes where it belongs now. Nothing to do while it is closed.
+pub(crate) fn restage_bar(app: &AppHandle) {
+    if shared(app).lock().mode == Mode::Panel {
+        set_input_bounds(app, bar_stage().column);
+        send_overlay_state(app);
     }
 }
 
@@ -628,6 +712,9 @@ fn latch_display(app: &AppHandle) {
 /// B-025: a display came, went or changed scale. The bar goes back to its
 /// place and every output stays inside its own display.
 pub fn on_display_change(app: &AppHandle) {
+    // What is remembered about the displays and the text size is stale.
+    screen::invalidate();
+    text_scale::invalidate();
     let a = app.clone();
     debounce("display-change", layout::DROP_SETTLE_MS, move || {
         replace_windows(&a);
@@ -644,18 +731,14 @@ fn replace_windows(app: &AppHandle) {
 
 fn sync_input_bounds(app: &AppHandle) {
     keep_on_top(app);
-    let (mode, height) = {
-        let st = shared(app);
-        let s = st.lock();
-        (s.mode, s.input_height)
-    };
+    let mode = shared(app).lock().mode;
     let Some(h) = hwnd(app, OVERLAY) else {
         return;
     };
     if mode != Mode::Panel {
         return;
     }
-    let want = input_rect(height);
+    let want = bar_stage().column;
     let have = motion::glass(h);
     if (have.height - want.height).abs() >= 1.0 || (have.y - want.y).abs() >= 1.0 {
         set_input_bounds(app, want);
@@ -706,7 +789,7 @@ pub fn expand_panel(app: &AppHandle) {
     let Some(h) = flags::hwnd_of(&w) else {
         return;
     };
-    let (was_pill, height) = {
+    let was_pill = {
         let st = shared(app);
         let mut s = st.lock();
         if s.mode == Mode::Hud {
@@ -715,16 +798,22 @@ pub fn expand_panel(app: &AppHandle) {
         let was = s.mode == Mode::Pill;
         s.mode = Mode::Panel;
         s.hidden = false;
-        (was, s.input_height)
+        was
     };
     *fold_pending().lock() = None;
     flags::set_focusable(h, true);
     flags::pin_on_top(h);
     bar_mark("top");
-    send_overlay_state(app);
+    // The state is built once. The bar gets it now and is shown; the answer
+    // windows get theirs after, so they never stand between the shortcut
+    // and the bar.
+    let base = overlay_base(app);
+    emit(app, OVERLAY, "overlay:state", base.v.clone());
     bar_mark("state");
     motion::stop(h);
-    set_input_bounds(app, input_rect(height));
+    // The whole stage at once: the tray's rows have their room before the
+    // first of them shows.
+    set_input_bounds(app, base.stage.column);
     if was_pill {
         let app2 = app.clone();
         debounce("sync-input", layout::T_EXPAND, move || {
@@ -734,6 +823,7 @@ pub fn expand_panel(app: &AppHandle) {
     bar_mark("placed");
     flags::show_focused(&w);
     bar_mark("focus");
+    send_output_states(app, &base);
     hotkeys::apply(app);
 }
 
@@ -755,7 +845,7 @@ pub fn collapse_panel(app: &AppHandle) {
         let mut s = st.lock();
         let was = s.mode != Mode::Pill;
         s.mode = Mode::Pill;
-        s.input_height = layout::DEFAULT_INPUT_HEIGHT;
+        s.input_height = layout::BAR_REST;
         was
     };
     drop_bar_request();
@@ -998,7 +1088,9 @@ pub fn on_escape(app: &AppHandle) {
         return;
     }
     if mode == Mode::Hud {
-        exit_hud(app);
+        // Esc in the layout editor puts the bar back where it was; Enter
+        // and Done keep the new place.
+        cancel_hud(app);
         return;
     }
     for label in [SETTINGS, HISTORY] {
@@ -1073,30 +1165,16 @@ pub fn on_hotkey(app: &AppHandle, action: &str) {
     }
 }
 
-/// IPC-03: the bar's content height changed.
+/// IPC-03: how much of its stage the open bar covers changed (a row came
+/// or went, the question wrapped). The window does not move: it has been
+/// the whole stage since it opened. The height is kept for `bar_rect`, so
+/// the next answer window docks against what is drawn.
 pub fn overlay_resize(app: &AppHandle, height: f64) {
-    {
-        let st = shared(app);
-        let mut s = st.lock();
-        if s.mode != Mode::Panel {
-            return;
-        }
+    let st = shared(app);
+    let mut s = st.lock();
+    if s.mode == Mode::Panel && height.is_finite() {
         s.input_height = height;
     }
-    let Some(h) = hwnd(app, OVERLAY) else {
-        return;
-    };
-    if motion::is_animating(h) {
-        // A menu opened while the bar glides in: the height is kept above
-        // and applied once the glide ends, so the menu is never left cut
-        // off by a window still at its old size.
-        let app2 = app.clone();
-        debounce("sync-input", layout::T_EXPAND, move || {
-            sync_input_bounds(&app2)
-        });
-        return;
-    }
-    set_input_bounds(app, input_rect(height));
 }
 
 // ------------------------------------------------- keyboard and a11y
@@ -1132,6 +1210,17 @@ pub fn announce(app: &AppHandle, text: &str, priority: &str) -> Option<String> {
         s.mode == Mode::Panel && !s.hidden
     };
     let to = announce_target(flags::foreground_label().as_deref(), bar_open)?;
+    // Spoken through the page's own accessibility tree when a reader is
+    // listening to it, so the words come from the same provider as the
+    // tree; else as a UI Automation notification on the window itself.
+    if let Some(h) = hwnd(app, &to) {
+        let (say, loud) = (text.clone(), priority == "assertive");
+        let _ = crate::shell::platform::post(Box::new(move || {
+            if !crate::ui::a11y::say(h, &say, loud) {
+                speak(h, &say, loud);
+            }
+        }));
+    }
     emit(
         app,
         &to,
@@ -1139,6 +1228,42 @@ pub fn announce(app: &AppHandle, text: &str, priority: &str) -> Option<String> {
         json!({ "text": text, "priority": priority }),
     );
     Some(to)
+}
+
+/// Raises `text` as a UI Automation notification on window `h`, through
+/// the provider Windows makes for any window. Nothing happens, and nothing
+/// is built, unless a screen reader or another UIA client is listening.
+/// Assertive words interrupt; polite ones wait their turn.
+fn speak(h: isize, text: &str, assertive: bool) {
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Accessibility::{
+        NotificationKind_Other, NotificationProcessing_All, NotificationProcessing_ImportantAll,
+        UiaClientsAreListening, UiaHostProviderFromHwnd, UiaRaiseNotificationEvent,
+    };
+    // SAFETY: no arguments.
+    if !unsafe { UiaClientsAreListening() }.as_bool() {
+        return;
+    }
+    let processing = if assertive {
+        NotificationProcessing_ImportantAll
+    } else {
+        NotificationProcessing_All
+    };
+    // SAFETY: `h` is one of our own window handles, read a moment ago; a
+    // handle that has since gone makes the first call fail and we stop.
+    unsafe {
+        let Ok(provider) = UiaHostProviderFromHwnd(HWND(h as *mut core::ffi::c_void)) else {
+            return;
+        };
+        let _ = UiaRaiseNotificationEvent(
+            &provider,
+            NotificationKind_Other,
+            processing,
+            &BSTR::from(text),
+            &BSTR::from("aevaleron.announce"),
+        );
+    }
 }
 
 fn bar_requested() -> &'static Mutex<Option<Instant>> {
@@ -1310,6 +1435,23 @@ fn hud_size() -> (f64, f64) {
 }
 
 pub fn exit_hud(app: &AppHandle) {
+    leave_hud(app, true);
+}
+
+/// Leaves the layout editor and puts the bar back where it was before
+/// (Esc). Nothing is stored: the saved place is still the old one.
+pub fn cancel_hud(app: &AppHandle) {
+    leave_hud(app, false);
+}
+
+/// Whether leaving the layout editor stores a place for the bar, and which:
+/// the snapped or dragged one when the person keeps it, nothing when they
+/// back out.
+fn hud_place(keep: bool, pending: Option<Value>, here: impl FnOnce() -> Value) -> Option<Value> {
+    keep.then(|| pending.unwrap_or_else(here))
+}
+
+fn leave_hud(app: &AppHandle, keep: bool) {
     let Some(h) = hwnd(app, OVERLAY) else {
         return;
     };
@@ -1321,9 +1463,12 @@ pub fn exit_hud(app: &AppHandle) {
         }
         s.hud_pending.take()
     };
-    let pos =
-        pending.unwrap_or_else(|| layout::pos_from_rect(bar_area(), motion::glass(h)).to_value());
-    store::get().set_overlay_pos(&pos);
+    let place = hud_place(keep, pending, || {
+        layout::pos_from_rect(bar_area(), motion::glass(h)).to_value()
+    });
+    if let Some(pos) = place {
+        store::get().set_overlay_pos(&pos);
+    }
     apply_input_limits(app);
     collapse_panel(app);
     if let Some(s) = window(app, SETTINGS) {
@@ -1580,13 +1725,16 @@ pub fn on_window_event(w: &crate::shell::Window, event: &crate::shell::WindowEve
             // Private apps: the app under the bar may be another one now.
             if label == OVERLAY {
                 crate::privacy::bar_focused(&app);
+                // The page waits on this, not on a timer, to say its field
+                // has the keyboard (`bar:ready`).
+                emit(&app, OVERLAY, "bar:focused", json!({}));
             }
         }
+        E::Focused(false) => {}
         E::Resized(_) => on_resized(&app, &label),
         E::Moved(_) => on_moved(&app, &label),
         E::ScaleFactorChanged { .. } => on_display_change(&app),
         E::Destroyed => on_destroyed(&app, &label),
-        _ => {}
     }
 }
 
@@ -1730,6 +1878,30 @@ mod tests {
     }
 
     #[test]
+    fn a_task_beginning_reaches_the_bar_too() {
+        assert!(also_to_bar("output-1", "agent:begin"));
+        // Only that one event, and never twice to the bar itself.
+        assert!(!also_to_bar(OVERLAY, "agent:begin"));
+        assert!(!also_to_bar("output-1", "agent:step"));
+        assert!(!also_to_bar("output-1", "chat:user"));
+    }
+
+    #[test]
+    fn esc_in_the_layout_editor_stores_nothing() {
+        let snapped = json!({ "h": "right", "v": "top" });
+        let here = || json!({ "h": "left", "v": "bottom" });
+        // Enter or Done: the snapped place, or where the card is.
+        assert_eq!(
+            hud_place(true, Some(snapped.clone()), here),
+            Some(snapped.clone())
+        );
+        assert_eq!(hud_place(true, None, here), Some(here()));
+        // Esc: nothing is stored, so the bar goes back where it was.
+        assert_eq!(hud_place(false, Some(snapped), here), None);
+        assert_eq!(hud_place(false, None, here), None);
+    }
+
+    #[test]
     fn announce_goes_to_focused_window() {
         assert_eq!(
             announce_target(Some("output-2"), true),
@@ -1858,11 +2030,11 @@ mod tests {
 
     /// B-094: nothing slow or locking runs while `overlay_state` holds the
     /// shared lock: no store read, hook, area or network check between
-    /// taking the lock and dropping it.
+    /// taking the lock and dropping it. The reading is in `overlay_base`.
     #[test]
     fn overlay_state_lock_scope() {
         let src = include_str!("mod.rs");
-        let start = src.find("pub fn overlay_state(").unwrap();
+        let start = src.find("fn overlay_base(").unwrap();
         let body = &src[start..];
         // The function ends at the first brace in column 0 (LF or CRLF).
         let body = &body[..body.find("\n}").unwrap()];
@@ -1907,18 +2079,26 @@ mod tests {
             "button",
         ];
         const OUTPUT_ONLY: [&str; 2] = ["label", "focused"];
+        // The bar's stage: the margin round its glass, and which way its
+        // tray opens.
+        const STAGE: [&str; 2] = ["stageMargin", "barFlip"];
         let src = include_str!("mod.rs");
-        let start = src.find("pub fn overlay_state(").unwrap();
-        let body = &src[start..];
-        let body = &body[..body.find("\n}").unwrap()];
-        let mut got = top_level_keys(body);
+        // The shared fields are set in one function and an output window's
+        // own in another, which also replaces two of the shared ones.
+        let mut got = Vec::new();
+        for name in ["fn overlay_base(", "fn overlay_own("] {
+            let body = &src[src.find(name).unwrap()..];
+            got.extend(top_level_keys(&body[..body.find("\n}").unwrap()]));
+        }
         let mut want: Vec<&str> = ELECTRON
             .iter()
             .chain(TAURI.iter())
             .chain(OUTPUT_ONLY.iter())
+            .chain(STAGE.iter())
             .copied()
             .collect();
         got.sort_unstable();
+        got.dedup();
         want.sort_unstable();
         assert_eq!(got, want);
     }

@@ -140,6 +140,17 @@ const INVOKE_CHANNELS = new Set([
   'agents:get',
   'agents:set',
   'agents:test',
+  'agents:apps',
+  'agents:watch',
+  'agents:time',
+  'agents:time-reset',
+  'agents:release',
+  'agents:cancel',
+  'agents:awake',
+  'agents:chime',
+  'agents:takeover-status',
+  'agents:takeover',
+  'agents:takeover-undo',
   // end agents lane
   // region-text lane
   'region:note-ready',

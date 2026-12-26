@@ -150,9 +150,7 @@ pub fn fetch(s: &VoiceSettings) {
         if chosen && (now.dictation || now.wake) && whisper::cpu_ok() {
             let new = model::path(m);
             let load = crate::shell::async_runtime::spawn_blocking(move || {
-                if whisper::preload(&new) {
-                    tune_soon(new);
-                }
+                load_tuned(&new);
             });
             let _ = load.await;
         }
@@ -170,9 +168,17 @@ const TUNE_TRIES: u32 = 6;
 /// run the model at `path` quickest on this PC ([`whisper::tune`]). Once in
 /// a run of the app, and never in the smoke run, whose probes time the
 /// engine themselves and call the measuring by hand.
+///
+/// The answer is kept in the settings under the model's file and the
+/// processor's thread count ([`tuned_name`]), and a later launch uses it
+/// as it is ([`recall`]). The measuring builds a session for each count
+/// and runs seven seconds of sound through each: it was most of what the
+/// app did in its first half minute, on every launch.
 pub fn tune_soon(path: PathBuf) {
-    let asked = TUNE_ASKED.swap(true, Ordering::SeqCst);
-    if asked || crate::selftest::smoke_enabled() {
+    if crate::selftest::smoke_enabled() || remembered(&path).is_some() {
+        return;
+    }
+    if TUNE_ASKED.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
@@ -184,10 +190,73 @@ pub fn tune_soon(path: PathBuf) {
             }
             if let Some(line) = whisper::tune(&path, &busy) {
                 super::log_line(&serde_json::json!({ "threads": line }));
+                remember(&path, whisper::tuned());
                 return;
             }
         }
     });
+}
+
+/// The settings key the measured thread counts are kept under.
+const TUNED_KEY: &str = "voiceThreads";
+
+fn logical() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// What a measurement is filed under: the model's file and how many
+/// threads the processor has. Another model, or the same profile on
+/// another PC, is measured afresh.
+fn tuned_name(path: &Path, logical: usize) -> String {
+    let file = path.file_name().map(|f| f.to_string_lossy().into_owned());
+    format!("{}@{logical}", file.unwrap_or_default())
+}
+
+/// The count kept under `name` in the stored object, when it is one a
+/// session can be made with.
+fn tuned_in(all: Option<&serde_json::Value>, name: &str) -> Option<i32> {
+    let n = all?.get(name)?.as_i64()?;
+    (1..=64).contains(&n).then_some(n as i32)
+}
+
+fn remembered(path: &Path) -> Option<i32> {
+    let all = crate::store::try_get()?.raw(TUNED_KEY);
+    tuned_in(all.as_ref(), &tuned_name(path, logical()))
+}
+
+fn remember(path: &Path, threads: i32) {
+    let Some(store) = crate::store::try_get().filter(|_| threads > 0) else {
+        return;
+    };
+    let mut all = match store.raw(TUNED_KEY) {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    all.insert(tuned_name(path, logical()), serde_json::json!(threads));
+    store.set_raw(TUNED_KEY, serde_json::Value::Object(all));
+}
+
+/// Hands the engine the thread count measured for this model in an earlier
+/// run, before the model is loaded, so its session is made with that count
+/// from the start. The smoke run measures by hand and starts from nothing.
+fn recall(path: &Path) {
+    if crate::selftest::smoke_enabled() {
+        return;
+    }
+    if let Some(n) = remembered(path) {
+        whisper::set_tuned(n);
+    }
+}
+
+/// Loads the model at `path` with its remembered thread count, or asks
+/// for the count to be measured when there is none. Whether it loaded.
+fn load_tuned(path: &Path) -> bool {
+    recall(path);
+    let loaded = whisper::preload(path);
+    if loaded {
+        tune_soon(path.to_path_buf());
+    }
+    loaded
 }
 
 /// `samples` with the silence before and after the speech cut off; None
@@ -272,16 +341,74 @@ pub fn warm(s: &VoiceSettings) {
     }
     if let Some(path) = usable(s).filter(|p| !whisper::loaded(p)) {
         std::thread::spawn(move || {
-            if whisper::preload(&path) {
-                tune_soon(path);
-            }
+            load_tuned(&path);
         });
     }
+}
+
+/// How long after the app starts the model is loaded.
+const WARM_WAIT: Duration = Duration::from_secs(4);
+
+/// [`warm`] for the app's start: the same load, a few seconds later and on
+/// a thread that gives way to everything else, so the tray icon, the
+/// shortcuts and the first bar are not waiting behind 64 MB of model. A
+/// dictation that starts sooner loads it at once (voice::start calls
+/// `warm`). The priority is the processor's only, not Windows' background
+/// mode, which also slows the disk: a dictation that begins mid-load waits
+/// for this same load to finish.
+pub fn warm_later(s: &VoiceSettings) {
+    if crate::selftest::smoke_enabled() {
+        // The probes time the engine from a known start.
+        return warm(s);
+    }
+    if !whisper::cpu_ok() {
+        return;
+    }
+    let Some(path) = usable(s).filter(|p| !whisper::loaded(p)) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("voice-warm".into())
+        .spawn(move || {
+            std::thread::sleep(WARM_WAIT);
+            // Settings may have changed while this waited: only the model
+            // still chosen, and only while something keeps one loaded.
+            let now = settings::get();
+            let wanted = (now.dictation || now.wake) && usable(&now).as_ref() == Some(&path);
+            if !wanted || whisper::loaded(&path) {
+                return;
+            }
+            low_priority();
+            load_tuned(&path);
+        });
+}
+
+/// Lowers the calling thread's priority, for work nobody is waiting for.
+fn low_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+    };
+    // SAFETY: the calling thread's own pseudo handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_count_is_kept_per_model_and_processor() {
+        let path = Path::new("C:/models/ggml-base-q5_1.bin");
+        assert_eq!(tuned_name(path, 12), "ggml-base-q5_1.bin@12");
+        let all = serde_json::json!({ "ggml-base-q5_1.bin@12": 4, "x@8": 0, "y@8": "six" });
+        assert_eq!(tuned_in(Some(&all), "ggml-base-q5_1.bin@12"), Some(4));
+        // The same model on a PC with another processor is measured anew.
+        assert_eq!(tuned_in(Some(&all), "ggml-base-q5_1.bin@16"), None);
+        // Nothing a session cannot be made with is taken from the file.
+        assert_eq!(tuned_in(Some(&all), "x@8"), None);
+        assert_eq!(tuned_in(Some(&all), "y@8"), None);
+        assert_eq!(tuned_in(None, "x@8"), None);
+    }
 
     fn ids(own: &model::Spec, language: &str) -> Vec<&'static str> {
         spares(own, language).iter().map(|m| m.id).collect()

@@ -68,8 +68,13 @@ fn create(app: &AppHandle, d: &screen::Display) -> crate::shell::Result<WebviewW
     let raw = capture::hwnd_of(&win);
     win::tool_window(raw, true);
     win::set_mouse_through(raw, true);
+    // The shadow watch must not hand the clicks back (platform.rs).
+    crate::shell::platform::note_through(raw, true);
     win::place(&win, d.phys);
-    capture::exclude_window(raw);
+    // A window Windows would not hide from capture gets paper, not glass
+    // made from a grab that holds the window itself (backdrop.rs).
+    let hidden = !capture::can_hide_from_capture() || capture::exclude_window(raw);
+    crate::windows::flags::note_hidden(raw, hidden);
     win.on_window_event(move |e| {
         if matches!(e, crate::shell::WindowEvent::Destroyed) {
             with(|s| s.closing.remove(&label));

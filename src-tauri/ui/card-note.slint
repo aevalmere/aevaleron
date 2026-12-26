@@ -1,34 +1,53 @@
-// The copy-text confirmation (renderer/region-note.html): beside the
-// rectangle the person drew, never focused, it says how much was copied and
-// how it starts, or that nothing readable was there, and goes by itself.
-// The window is the card (opaque); Rust hides it once the words have faded.
+// The copy-text confirmation (src/ui/cards.rs): beside the rectangle the
+// person drew, never focused, it says how much was copied and how it
+// starts, or that nothing readable was there, and goes by itself. The
+// window is see-through and lets the mouse through; the card is thin glass
+// as wide as its words, inside a margin that holds its shadow. Rust hides
+// the window once the card has faded.
 
-import { Theme, Glyph } from "theme.slint";
+import { Theme, Motion, Glyph } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 
 export component NoteWindow inherits Window {
-    background: Theme.base;
+    background: transparent;
     default-font-family: Theme.font;
 
     // "idle", "copied", "reading", "none" or "error".
     in property <string> kind: "idle";
-    // Not `title`: that is the window's own.
+    // Not "title": that is the window's own.
     in property <string> note-title;
     in property <string> lead;
+    // The window is over the rectangle, not under it: the card keeps to
+    // the window's bottom edge, next to what was drawn.
+    in property <bool> above: false;
+
+    // The room round the card for its shadow (region_text/note.rs SHADOW).
+    out property <length> margin: 24px;
 
     // An explanation may take two lines; the copied words keep to one.
     property <bool> explains: kind == "none" || kind == "error";
+    property <bool> up: root.kind != "idle";
+    property <length> room: root.width - 2 * root.margin;
 
-    Rectangle {
-        width: root.width;
-        height: root.height;
-        opacity: root.kind == "idle" ? 0 : 1;
-        animate opacity { duration: Theme.fast; }
+    card := GlassSurface {
+        // It settles the last few pixels toward the rectangle as it clears.
+        property <length> lift: root.up ? 0px : (root.above ? Theme.rise : -Theme.rise) / 2;
+        animate lift { duration: root.up ? Theme.reveal : Theme.exit; easing: Motion.ease-out; }
 
-        HorizontalLayout {
-            padding-top: Theme.sp-2;
-            padding-bottom: Theme.sp-2;
+        slot: 0;
+        radius: Theme.r-card;
+        width: min(root.room, body.preferred-width);
+        height: body.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.above ? root.height - root.margin - self.height : root.margin) + self.lift;
+        opacity: root.up ? 1 : 0;
+        animate opacity { duration: root.up ? Theme.reveal : Theme.exit; easing: Motion.ease-out; }
+
+        body := HorizontalLayout {
+            padding-top: Theme.sp-3;
+            padding-bottom: Theme.sp-3;
             padding-left: Theme.sp-4;
-            padding-right: Theme.sp-5;
+            padding-right: Theme.sp-4;
             spacing: Theme.sp-3;
 
             // The tick: only when something was copied.
@@ -46,7 +65,7 @@ export component NoteWindow inherits Window {
 
                 Text {
                     text: root.note-title;
-                    font-size: Theme.caption;
+                    font-size: Theme.t-small;
                     font-weight: 600;
                     color: Theme.label;
                     overflow: elide;
@@ -54,18 +73,20 @@ export component NoteWindow inherits Window {
 
                 if root.lead != "" && !root.explains: Text {
                     text: root.lead;
-                    font-size: Theme.caption;
+                    font-size: Theme.t-small;
                     color: Theme.label-2;
                     overflow: elide;
                 }
 
                 if root.lead != "" && root.explains: Text {
+                    // As wide as the card can get, less its padding, so a
+                    // long explanation wraps instead of asking for one line.
+                    max-width: root.room - 2 * Theme.sp-4;
                     text: root.lead;
-                    font-size: Theme.caption;
+                    font-size: Theme.t-small;
                     color: Theme.label-2;
                     wrap: word-wrap;
                     overflow: elide;
-                    max-height: 2.8 * Theme.caption;
                 }
             }
         }

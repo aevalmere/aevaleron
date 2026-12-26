@@ -1,9 +1,12 @@
-// The bar's window (renderer/index.html): the orb, the open bar with what
-// hangs under it, and the layout editor. The window is see-through: only
-// what is drawn takes clicks. Its size is Rust's; the open bar reports the
-// height it needs (content-height), as the page did with overlay:resize.
+// The bar's window: the orb, the open bar with its tray, and the layout
+// editor. The window is a see-through stage that never changes size while
+// the bar is open: the glass sits inside a clear margin (stage-margin) that
+// holds its shadow, and the tray's rows appear in room that is already
+// there, so nothing is ever cropped while a window catches up. Only what is
+// drawn takes clicks.
 
-import { Theme, Glyph, IconButton, Chip, Button, MenuRow } from "theme.slint";
+import { Theme, Motion, Glyph, Tip, TipLayer, FocusRing, IconButton, Button, MenuRow } from "theme.slint";
+import { GlassSurface } from "glass.slint";
 
 export struct ModelRow {
     header: bool,
@@ -11,13 +14,49 @@ export struct ModelRow {
     marked: bool,
 }
 
-// What hangs under the bar: paper with the same hairline edge as every
-// other window, so it reads as one family over any wallpaper.
-component Plate inherits Rectangle {
-    background: Theme.base;
-    border-radius: Theme.r-plate;
-    border-width: 1px;
-    border-color: Theme.hairline;
+// A quiet pill on the tray's glass: an example to start from, or a small
+// action. ringed: Tab is on it.
+component TrayChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> ringed: false;
+    callback clicked();
+
+    height: Theme.target * Theme.text-scale;
+    min-width: 48px;
+    preferred-width: chip-label.preferred-width + 2 * Theme.sp-3;
+    max-width: chip-label.preferred-width + 2 * Theme.sp-3;
+    border-radius: self.height / 2;
+    background: chip-touch.pressed ? Theme.fill-4 : chip-touch.has-hover ? Theme.fill-3 : Theme.fill-2;
+    animate background { duration: Theme.fast; easing: Motion.ease-out; }
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    chip-label := Text {
+        x: Theme.sp-3;
+        width: parent.width - 2 * Theme.sp-3;
+        text: root.text;
+        font-size: Theme.t-small;
+        color: Theme.label;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    FocusRing {
+        on: root.ringed;
+        radius: root.border-radius;
+    }
+
+    chip-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
 }
 
 export component BarWindow inherits Window {
@@ -29,29 +68,39 @@ export component BarWindow inherits Window {
     in property <string> mode: "pill";
     in property <bool> button: false;
 
+    // The clear room round the glass, for its shadow. The window is the
+    // glass plus this on every side (windows::layout::BAR_MARGIN).
+    in property <length> stage-margin: 24px;
+    // No room under the bar on this display: the tray opens over it and the
+    // capsule keeps its bottom edge.
+    in property <bool> flip: false;
+
     // The orb.
     in property <string> pill-state: "idle";
     in property <string> pill-label: "";
     in property <bool> pill-alert: false;
     in property <bool> pill-orbit: false;
 
-    // The token: what Enter does.
+    // The token: what Enter does. Ask and Do share one fixed slot, so the
+    // typed text never moves when the guess changes; the longer words of a
+    // waiting task (Reply, Start, Continue, Starting) make it wide.
     in property <string> intent: "ask";
     in property <string> token-name: "Ask";
-    in property <bool> token-rest: true;
+    in property <bool> token-wide: false;
     in property <bool> token-locked: false;
     in property <bool> token-unsure: false;
+    in property <bool> token-pending: false;
 
     // The field.
     in-out property <string> text <=> input.text;
-    in property <string> placeholder: "Ask or do";
+    in property <string> placeholder: "Ask about your screen, or say what to do";
     out property <bool> input-focused: input.has-focus;
     out property <length> caret-x;
     out property <length> caret-y;
     out property <length> line-height: Theme.bar-size * 1.34;
     out property <length> field-height: input.height;
 
-    // Chips on the bar.
+    // Chips.
     in property <string> model-name;
     in property <string> target-text;
 
@@ -62,7 +111,16 @@ export component BarWindow inherits Window {
 
     in property <bool> region-active: false;
 
-    // Under the bar.
+    // Where Tab is: 0 the field, 1 the token, 2 the new-conversation chip,
+    // 3 the usual-model chip, 10 and up the examples, 30 the whole-screen
+    // chip, 40 the notice's button, 50 the mic, 51 the area button, 52
+    // Settings, 53 minimise. The field keeps the caret all along; Rust
+    // moves the ring.
+    in property <int> ring: 0;
+    // The last thing announced to this window (a11y:say), as live text.
+    in property <string> said;
+
+    // The tray.
     in property <bool> tip-shown: false;
     in property <bool> menu-open: false;
     in property <int> menu-mark: 0;
@@ -71,6 +129,7 @@ export component BarWindow inherits Window {
     in property <string> model-empty;
     in property <[string]> examples;
     in property <string> region-text;
+    in property <string> hint-text;
     in property <string> status-text;
     in property <string> notice-text;
     in property <string> notice-button;
@@ -79,8 +138,17 @@ export component BarWindow inherits Window {
     // The layout editor.
     in property <bool> hud-snapped: false;
 
-    // The height the open bar needs, menus and rows included.
-    out property <length> content-height: col.preferred-height;
+    property <length> m: root.stage-margin;
+    property <bool> has-menu: root.menu-open || root.model-open;
+    property <bool> has-examples: root.examples.length > 0 && root.text == "";
+    property <bool> has-info: root.status-text != "" || root.notice-text != "" || root.region-text != "" || root.target-text != "" || root.model-name != "" || root.has-examples || root.hint-text != "";
+    property <bool> tray-on: root.mode == "panel" && (root.has-menu || root.has-info);
+    // What is left of the stage for the tray.
+    property <length> tray-room: root.height - 2 * root.m - capsule.height - Theme.sp-2;
+
+    // The height the bar covers, tray included: where an answer window may
+    // start. The window itself does not follow it.
+    out property <length> content-height: capsule.height + (root.tray-on ? Theme.sp-2 + tray.height : 0px);
 
     // Where the tour's targets are, in this window (buddy:resolve).
     out property <length> pill-x: orb.absolute-position.x;
@@ -110,17 +178,23 @@ export component BarWindow inherits Window {
     callback region-clicked();
     callback region-clear();
     callback settings-clicked();
-    callback close-clicked();
+    callback minimize-clicked();
     callback example-clicked(int);
     callback notice-clicked();
     callback hud-done();
     callback hud-drag();
     callback edited(string);
-    callback clicked-elsewhere();
     callback field-context();
+    // A character typed before the bar had opened (the window had the
+    // keyboard already): the character itself, as Windows composed it.
+    callback early-key(string);
 
     public function focus-input() {
         input.focus();
+    }
+
+    public function focus-early() {
+        early.focus();
     }
 
     public function select-all-input() {
@@ -131,18 +205,53 @@ export component BarWindow inherits Window {
         input.set-selection-offsets(pos, pos);
     }
 
+    changed tip-shown => {
+        if (root.tip-shown) {
+            Tip.show("Type ? first or press Ctrl+1 to ask, > or Ctrl+2 to do. Click to choose", token.absolute-position.x, token.absolute-position.y, token.width, token.height);
+        } else {
+            Tip.hide();
+        }
+    }
+
+    // Keys that land while the orb is all there is. They are kept and typed
+    // into the field when the bar opens.
+    early := FocusScope {
+        width: 0;
+        height: 0;
+        enabled: root.mode == "pill";
+        key-pressed(e) => {
+            root.early-key(e.text);
+            return accept;
+        }
+    }
+
     // ------------------------------------------------------------ orb
-    orb := Rectangle {
+    // Glass (slot 0): the plate is its fill, so nothing opaque sits under
+    // the glyph. A hover lifts it with a wash of light, and the working
+    // ring is the only line it ever has.
+    orb := GlassSurface {
+        slot: 0;
+        on: root.mode == "pill" && root.button;
         visible: root.mode == "pill" && root.button;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        width: min(root.width, root.height);
+        width: max(1px, min(root.width, root.height) - 2 * root.m);
         height: self.width;
-        border-radius: self.width / 2;
-        background: orb-touch.has-hover ? Theme.raised : Theme.base;
-        border-width: root.pill-orbit ? 2px : 1px;
-        border-color: root.pill-orbit ? Theme.accent : Theme.hairline;
-        animate background { duration: Theme.fast; }
+        radius: self.width / 2;
+
+        accessible-role: AccessibleRole.button;
+        accessible-label: "Open Aevaleron";
+        accessible-action-default => {
+            root.pill-clicked();
+        }
+
+        Rectangle {
+            border-radius: orb.radius;
+            background: orb-touch.has-hover ? #ffffff59 : transparent;
+            border-width: root.pill-orbit ? 2px : 0px;
+            border-color: Theme.accent;
+            animate background { duration: Theme.fast; easing: Motion.ease-out; }
+        }
 
         Text {
             visible: root.pill-label == "";
@@ -152,6 +261,7 @@ export component BarWindow inherits Window {
             color: Theme.label;
             horizontal-alignment: center;
             vertical-alignment: center;
+            accessible-role: none;
         }
 
         Text {
@@ -162,6 +272,7 @@ export component BarWindow inherits Window {
             color: Theme.accent-text;
             horizontal-alignment: center;
             vertical-alignment: center;
+            accessible-role: none;
         }
 
         Rectangle {
@@ -176,104 +287,147 @@ export component BarWindow inherits Window {
 
         orb-touch := TouchArea {
             mouse-cursor: pointer;
-            clicked => { root.pill-clicked(); }
+            clicked => {
+                root.pill-clicked();
+            }
         }
     }
 
     // ---------------------------------------------------------- panel
     panel := Rectangle {
-      visible: root.mode == "panel";
-      x: 0;
-      y: 6px;
-      opacity: 0;
-      width: root.width;
-      height: col.preferred-height;
+        visible: root.mode == "panel";
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        opacity: 0;
 
-      // The bar arrives: a quick fade as it settles the last few pixels
-      // into place. It leaves at once, so the folded frame is an empty one.
-      states [
-          open when root.mode == "panel": {
-              y: 0px;
-              opacity: 1;
-              in {
-                  animate y, opacity {
-                      duration: Theme.reduced-motion ? 0ms : 160ms;
-                      easing: cubic-bezier(0.32, 0.72, 0, 1);
-                  }
-              }
-          }
-      ]
+        // The bar arrives with a short fade and nothing else: no slide, so
+        // the first frame is already in place. It leaves at once, so the
+        // folded frame is an empty one.
+        states [
+            open when root.mode == "panel": {
+                opacity: 1;
+                in {
+                    animate opacity {
+                        duration: 80ms;
+                        easing: Motion.ease-out;
+                    }
+                }
+            }
+        ]
 
-      col := VerticalLayout {
-        spacing: Theme.sp-2;
-        alignment: start;
+        // Glass (slot 1), thin: the plate is the capsule's fill, edge and
+        // shadow, so there is no fill and no outline here.
+        capsule := GlassSurface {
+            slot: 1;
+            on: root.mode == "panel";
+            x: root.m;
+            y: root.flip ? root.height - root.m - self.height : root.m;
+            width: root.width - 2 * root.m;
+            height: max(56px * Theme.text-scale, bar-row.min-height);
+            radius: min(self.height / 2, Theme.r-sheet);
 
-        capsule := Rectangle {
-            min-height: 56px * Theme.text-scale;
-            border-radius: min(self.height / 2, Theme.r-sheet);
-            background: Theme.base;
-            border-width: 1px;
-            border-color: root.input-focused ? Theme.slate-mist : Theme.hairline;
-            animate border-color { duration: Theme.fast; }
+            bar-row := HorizontalLayout {
+                padding: Theme.sp-2;
+                spacing: Theme.sp-2;
 
-            HorizontalLayout {
-                padding-left: Theme.sp-2;
-                padding-right: Theme.sp-2;
-                padding-top: Theme.sp-2;
-                padding-bottom: Theme.sp-2;
-                spacing: Theme.sp-1;
+                VerticalLayout {
+                    alignment: start;
+                    token := Rectangle {
+                        property <length> word-x: Theme.sp-3 + 16px * Theme.text-scale + Theme.sp-2;
+                        width: root.token-wide ? self.word-x + wide-word.preferred-width + Theme.sp-3 : 80px * Theme.text-scale;
+                        height: 40px * Theme.text-scale;
+                        border-radius: self.height / 2;
+                        background: root.intent == "do" && !root.token-pending ? Theme.accent-wash : token-touch.has-hover || root.menu-open ? Theme.fill-3 : Theme.fill-2;
+                        animate background { duration: Theme.fast; easing: Motion.ease-out; }
 
-                token := Rectangle {
-                    width: token-row.preferred-width;
-                    height: 40px * Theme.text-scale;
-                    border-radius: self.height / 2;
-                    background: root.intent == "do" ? Theme.accent-wash : token-touch.has-hover || root.menu-open ? Theme.fill-2 : Theme.fill-1;
-                    animate background { duration: Theme.fast; }
+                        accessible-role: AccessibleRole.button;
+                        accessible-label: "Enter will: " + root.token-name + (root.token-unsure ? ", a close call" : "") + ". Press to choose.";
+                        accessible-action-default => {
+                            root.token-clicked();
+                        }
 
-                    token-row := HorizontalLayout {
-                        padding-left: Theme.sp-3;
-                        padding-right: Theme.sp-3;
-                        spacing: Theme.sp-2;
                         Text {
+                            x: Theme.sp-3;
+                            width: 16px * Theme.text-scale;
                             text: root.intent == "do" ? Glyph.pointer : Glyph.bubble;
                             font-family: Theme.icons;
                             font-size: 14px * Theme.text-scale;
-                            color: root.intent == "do" || root.token-locked ? Theme.accent-text : Theme.label-2;
+                            // The token is a wash, so what is on it is
+                            // ink, pending or not: slate only reads on
+                            // bare glass, and the word says "Starting".
+                            color: Theme.label;
+                            horizontal-alignment: center;
                             vertical-alignment: center;
+                            accessible-role: none;
                         }
-                        if !root.token-rest: Text {
+
+                        // Ask and Do sit on the same spot and trade places
+                        // with a crossfade.
+                        Text {
+                            x: token.word-x;
+                            text: "Ask";
+                            font-size: Theme.row;
+                            // A choice the person made is a touch heavier
+                            // than a guess; the line under the bar says
+                            // it in words.
+                            font-weight: root.token-locked ? 700 : 600;
+                            color: Theme.label;
+                            vertical-alignment: center;
+                            opacity: !root.token-wide && root.intent != "do" ? 1 : 0;
+                            animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            x: token.word-x;
+                            text: "Do";
+                            font-size: Theme.row;
+                            font-weight: root.token-locked ? 700 : 600;
+                            color: Theme.label;
+                            vertical-alignment: center;
+                            opacity: !root.token-wide && root.intent == "do" ? 1 : 0;
+                            animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
+                            accessible-role: none;
+                        }
+
+                        wide-word := Text {
+                            x: token.word-x;
+                            visible: root.token-wide;
                             text: root.token-name;
                             font-size: Theme.row;
                             font-weight: 600;
-                            color: root.intent == "do" || root.token-locked ? Theme.accent-text : Theme.label;
+                            color: Theme.label;
                             vertical-alignment: center;
+                            accessible-role: none;
                         }
-                        if root.token-unsure: Rectangle {
-                            width: 6px;
-                            height: 6px;
-                                    border-radius: 3px;
-                            background: Theme.label-3;
+
+                        // A close call has no mark here: the line under
+                        // the bar says it in words ("Alt+Enter does it as
+                        // a task instead").
+
+                        FocusRing {
+                            on: root.ring == 1;
+                            radius: token.border-radius;
+                        }
+
+                        token-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.token-clicked();
+                            }
+                            changed has-hover => {
+                                root.token-hover(self.has-hover);
+                            }
                         }
                     }
-
-                    token-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.token-clicked(); }
-                        changed has-hover => { root.token-hover(self.has-hover); }
-                    }
-                }
-
-                if root.model-name != "": Chip {
-                    text: root.model-name;
-                    trailing: Glyph.close;
-                    clicked => { root.model-chip-clicked(); }
-                    trailing-clicked => { root.model-chip-clicked(); }
                 }
 
                 field := Rectangle {
                     horizontal-stretch: 1;
                     min-width: 120px;
-                    min-height: input.height + Theme.sp-2;
+                    min-height: max(40px * Theme.text-scale, input.height + Theme.sp-2);
 
                     Text {
                         visible: root.text == "";
@@ -284,6 +438,7 @@ export component BarWindow inherits Window {
                         font-size: Theme.bar-size;
                         color: Theme.label-3;
                         overflow: elide;
+                        accessible-role: none;
                     }
 
                     // A right press in the field opens the edit menu.
@@ -296,8 +451,8 @@ export component BarWindow inherits Window {
                     }
 
                     input := TextInput {
-                        x: Theme.sp-2;
-                            width: parent.width - 2 * Theme.sp-2;
+                        x: Theme.sp-1;
+                        width: parent.width - 2 * Theme.sp-1;
                         height: min(max(self.preferred-height, root.line-height), root.line-height * 7);
                         font-size: Theme.bar-size;
                         color: Theme.label;
@@ -305,7 +460,12 @@ export component BarWindow inherits Window {
                         single-line: false;
                         selection-background-color: Theme.selection;
                         selection-foreground-color: Theme.label;
-                        edited => { root.edited(self.text); }
+                        // A fixed name: the placeholder changes with the state.
+                        accessible-label: "Ask or tell Aevaleron";
+                        accessible-placeholder-text: root.placeholder;
+                        edited => {
+                            root.edited(self.text);
+                        }
                         cursor-position-changed(p) => {
                             root.caret-x = p.x;
                             root.caret-y = p.y;
@@ -313,162 +473,305 @@ export component BarWindow inherits Window {
                     }
                 }
 
-                if root.target-text != "": Chip {
-                    text: root.target-text;
-                    trailing: Glyph.add;
-                    trailing-clicked => { root.target-new(); }
-                }
-
-                mic := Rectangle {
-                    width: 36px * Theme.text-scale;
-                    height: self.width;
-                    border-radius: self.width / 2;
-                    background: root.mic-state == "listening" ? Theme.accent-wash : mic-touch.has-hover ? Theme.fill-2 : transparent;
-
-                    // Listening, the icon is a level meter.
-                    Rectangle {
-                        visible: root.mic-state == "listening";
-                        width: parent.width * (0.35 + 0.65 * root.mic-level);
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px * Theme.text-scale;
+                    mic := Rectangle {
+                        property <bool> tip-up: false;
+                        property <bool> tip-spent: false;
+                        width: 36px * Theme.text-scale;
                         height: self.width;
                         border-radius: self.width / 2;
-                        background: Theme.accent-wash;
-                    }
+                        background: root.mic-state == "listening" ? Theme.accent-wash : mic-touch.has-hover ? Theme.fill-3 : transparent;
+                        animate background { duration: Theme.fast; easing: Motion.ease-out; }
 
-                    Text {
-                        text: root.mic-state == "working" || root.mic-state == "preparing" ? Glyph.more : Glyph.mic;
-                        font-family: Theme.icons;
-                        font-size: 14px * Theme.text-scale;
-                        color: root.mic-state == "listening" ? Theme.accent-text : root.mic-state == "error" ? Theme.danger : Theme.label-2;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                        accessible-role: AccessibleRole.button;
+                        accessible-label: root.mic-tip;
+                        accessible-enabled: root.mic-state != "working" && root.mic-state != "preparing";
+                        // One press starts listening, the next keeps what
+                        // was said: a press and a release at once.
+                        accessible-action-default => {
+                            root.mic-down();
+                            root.mic-up();
+                        }
 
-                    mic-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        pointer-event(e) => {
-                            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
-                                root.mic-down();
+                        FocusRing {
+                            on: root.ring == 50;
+                            radius: mic.border-radius;
+                        }
+
+                        // Listening, the icon is a level meter.
+                        Rectangle {
+                            visible: root.mic-state == "listening";
+                            width: parent.width * (0.35 + 0.65 * root.mic-level);
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: Theme.accent-wash;
+                        }
+
+                        Text {
+                            text: root.mic-state == "working" || root.mic-state == "preparing" ? Glyph.more : Glyph.mic;
+                            font-family: Theme.icons;
+                            font-size: 14px * Theme.text-scale;
+                            color: root.mic-state == "listening" || mic-touch.has-hover ? Theme.label : root.mic-state == "error" ? Theme.danger : Theme.label-2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        Timer {
+                            interval: Theme.tip-delay;
+                            running: mic-touch.has-hover && !mic.tip-up && !mic.tip-spent;
+                            triggered => {
+                                mic.tip-up = true;
+                                Tip.show(root.mic-tip, mic.absolute-position.x, mic.absolute-position.y, mic.width, mic.height);
                             }
-                            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
-                                root.mic-up();
+                        }
+
+                        mic-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            pointer-event(e) => {
+                                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                    mic.tip-spent = true;
+                                    if (mic.tip-up) {
+                                        mic.tip-up = false;
+                                        Tip.hide();
+                                    }
+                                    root.mic-down();
+                                }
+                                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                                    root.mic-up();
+                                }
+                            }
+                            changed has-hover => {
+                                if (!self.has-hover) {
+                                    mic.tip-spent = false;
+                                    if (mic.tip-up) {
+                                        mic.tip-up = false;
+                                        Tip.hide();
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                IconButton {
-                    size: 36px * Theme.text-scale;
-                    glyph: Glyph.area;
-                    active: root.region-active;
-                    clicked => { root.region-clicked(); }
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px * Theme.text-scale;
+                    IconButton {
+                        size: 36px * Theme.text-scale;
+                        glyph: Glyph.area;
+                        tip: root.region-active ? "Pick another area (Ctrl+R)" : "Ask about one area (Ctrl+R)";
+                        active: root.region-active;
+                        focusable: false;
+                        clicked => {
+                            root.region-clicked();
+                        }
+                        FocusRing {
+                            on: root.ring == 51;
+                            radius: parent.border-radius;
+                        }
+                    }
                 }
 
-                IconButton {
-                    size: 36px * Theme.text-scale;
-                    glyph: Glyph.settings;
-                    clicked => { root.settings-clicked(); }
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px * Theme.text-scale;
+                    IconButton {
+                        size: 36px * Theme.text-scale;
+                        glyph: Glyph.settings;
+                        tip: "Settings (Ctrl+,)";
+                        focusable: false;
+                        clicked => {
+                            root.settings-clicked();
+                        }
+                        FocusRing {
+                            on: root.ring == 52;
+                            radius: parent.border-radius;
+                        }
+                    }
                 }
 
-                IconButton {
-                    size: 36px * Theme.text-scale;
-                    glyph: Glyph.minimize;
-                    clicked => { root.close-clicked(); }
+                // Puts the bar and its answers away (Esc folds the bar
+                // alone and leaves the answers).
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px * Theme.text-scale;
+                    IconButton {
+                        size: 36px * Theme.text-scale;
+                        glyph: Glyph.minimize;
+                        tip: "Minimize (Ctrl+M)";
+                        focusable: false;
+                        clicked => {
+                            root.minimize-clicked();
+                        }
+                        FocusRing {
+                            on: root.ring == 53;
+                            radius: parent.border-radius;
+                        }
+                    }
                 }
             }
         }
 
-        if root.tip-shown: Plate {
-            height: tip-text.preferred-height + 2 * Theme.sp-2;
-            tip-text := Text {
-                x: Theme.sp-3;
-                width: parent.width - 2 * Theme.sp-3;
-                text: "Ask ? or Ctrl+1 · Do > or Ctrl+2 · Alt+Enter does the other · Alt+Down for this menu";
-                font-size: Theme.caption;
-                color: Theme.label-2;
-                wrap: word-wrap;
-                vertical-alignment: center;
-            }
-        }
+        // Glass (slot 2): one tray for everything that hangs off the bar.
+        // Either a menu (what Enter does, or the models) or the quiet rows:
+        // what went wrong, what is missing, the area, the conversation, the
+        // examples and the hint. Sections are set apart by space alone.
+        tray := GlassSurface {
+            slot: 2;
+            on: root.tray-on;
+            visible: root.tray-on;
+            x: root.m;
+            y: root.flip ? capsule.y - Theme.sp-2 - self.height : capsule.y + capsule.height + Theme.sp-2;
+            width: root.width - 2 * root.m;
+            height: min(tray-col.preferred-height, max(root.tray-room, 48px));
+            radius: Theme.r-tray;
 
-        if root.menu-open: HorizontalLayout {
-            alignment: start;
-            Plate {
-                width: 300px * Theme.text-scale;
-                height: menu-col.preferred-height;
-                menu-col := VerticalLayout {
-                    padding: Theme.sp-1;
+            tray-col := VerticalLayout {
+                padding: Theme.sp-3;
+                spacing: Theme.sp-3;
+                alignment: start;
+
+                if root.menu-open: VerticalLayout {
                     MenuRow {
                         text: "Ask about the screen";
-                        keys: "?   Ctrl+1";
+                        keys: "Type ? first, or Ctrl+1";
                         checked: root.intent == "ask";
                         selected: root.menu-mark == 0;
-                        clicked => { root.intent-picked(0); }
+                        clicked => {
+                            root.intent-picked(0);
+                        }
                     }
+
                     MenuRow {
                         text: "Do it as a task";
-                        keys: ">   Ctrl+2";
+                        keys: "Type > first, or Ctrl+2";
                         checked: root.intent == "do";
                         selected: root.menu-mark == 1;
-                        clicked => { root.intent-picked(1); }
+                        clicked => {
+                            root.intent-picked(1);
+                        }
                     }
                 }
-            }
-        }
 
-        if root.model-open: Plate {
-            height: min(model-col.preferred-height, 280px * Theme.text-scale);
-            Flickable {
-                content-height: model-col.preferred-height;
-                model-col := VerticalLayout {
-                    padding: Theme.sp-1;
-                    for row[i] in root.model-rows: Rectangle {
-                        height: row.header ? 26px * Theme.text-scale : 34px * Theme.text-scale;
+                if root.model-open && !root.menu-open: Rectangle {
+                    height: min(model-col.preferred-height, 292px * Theme.text-scale, max(root.tray-room - 2 * Theme.sp-3, 36px));
+                    Flickable {
+                        content-height: model-col.preferred-height;
+                        model-col := VerticalLayout {
+                            alignment: start;
+                            for row[i] in root.model-rows: Rectangle {
+                                height: row.header ? 28px * Theme.text-scale : 36px * Theme.text-scale;
+                                border-radius: Theme.r-row;
+                                background: !row.header && row.marked ? Theme.fill-3 : !row.header && row-touch.has-hover ? Theme.fill-2 : transparent;
+                                // A role cannot change with the row, so a
+                                // heading and a choice each get their own.
+                                if row.header: Rectangle {
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: row.text;
+                                }
+                                if !row.header: Rectangle {
+                                    accessible-role: list-item;
+                                    accessible-label: row.text;
+                                    accessible-item-selected: row.marked;
+                                    accessible-action-default => {
+                                        root.model-picked(i);
+                                    }
+                                }
+                                Text {
+                                    accessible-role: none;
+                                    x: Theme.sp-2;
+                                    width: parent.width - 2 * Theme.sp-2;
+                                    text: row.text;
+                                    font-size: row.header ? Theme.t-caption : Theme.t-small;
+                                    font-weight: row.header ? 600 : 400;
+                                    color: row.header ? Theme.label-3 : Theme.label;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                row-touch := TouchArea {
+                                    enabled: !row.header;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.model-picked(i);
+                                    }
+                                }
+                            }
+                            if root.model-empty != "": HorizontalLayout {
+                                padding-left: Theme.sp-2;
+                                padding-right: Theme.sp-2;
+                                Text {
+                                    text: root.model-empty;
+                                    font-size: Theme.t-small;
+                                    color: Theme.label-2;
+                                    height: 36px * Theme.text-scale;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !root.has-menu && root.status-text != "": Text {
+                    text: root.status-text;
+                    font-size: Theme.t-small;
+                    color: Theme.label;
+                    wrap: word-wrap;
+                }
+
+                if !root.has-menu && root.notice-text != "": Rectangle {
+                    height: max(notice-row.preferred-height, Theme.target * Theme.text-scale);
+                    // A nudge: the row answers an Enter that could not go.
+                    Rectangle {
+                        x: -Theme.sp-2;
+                        y: -Theme.sp-1;
+                        width: parent.width + 2 * Theme.sp-2;
+                        height: parent.height + 2 * Theme.sp-1;
                         border-radius: Theme.r-row;
-                        background: !row.header && (row.marked || row-touch.has-hover) ? Theme.fill-2 : transparent;
-                        Text {
-                            x: Theme.sp-3;
-                            width: parent.width - 2 * Theme.sp-3;
-                            text: row.text;
-                            font-size: row.header ? Theme.meta : Theme.row;
-                            font-weight: row.header ? 600 : 400;
-                            color: row.header ? Theme.label-3 : Theme.label;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        row-touch := TouchArea {
-                            enabled: !row.header;
-                            clicked => { root.model-picked(i); }
-                        }
+                        background: root.notice-nudge ? Theme.accent-wash : transparent;
+                        animate background { duration: Theme.reveal; easing: Motion.ease-out; }
                     }
-                    if root.model-empty != "": Text {
-                        text: root.model-empty;
-                        font-size: Theme.row;
-                        color: Theme.label-3;
-                        height: 34px * Theme.text-scale;
-                        vertical-alignment: center;
+
+                    notice-row := HorizontalLayout {
+                        spacing: Theme.sp-3;
+                        Text {
+                            text: Glyph.info;
+                            font-family: Theme.icons;
+                            font-size: 14px * Theme.text-scale;
+                            color: Theme.accent-text;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: root.notice-text;
+                            font-size: Theme.t-small;
+                            color: Theme.label;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        if root.notice-button != "": VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: root.notice-button;
+                                prominent: true;
+                                focusable: false;
+                                focused: root.ring == 40;
+                                clicked => {
+                                    root.notice-clicked();
+                                }
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        if root.examples.length > 0 && root.text == "": HorizontalLayout {
-            spacing: Theme.sp-2;
-            alignment: start;
-            for ex[i] in root.examples: Chip {
-                text: ex;
-                solid: true;
-                clicked => { root.example-clicked(i); }
-            }
-        }
-
-        if root.region-text != "": HorizontalLayout {
-            alignment: start;
-            Plate {
-                height: 36px * Theme.text-scale;
-                width: region-row.preferred-width;
-                region-row := HorizontalLayout {
-                    padding-left: Theme.sp-3;
-                    padding-right: Theme.sp-1;
+                if !root.has-menu && root.region-text != "": HorizontalLayout {
                     spacing: Theme.sp-2;
                     Text {
                         text: Glyph.area;
@@ -476,75 +779,112 @@ export component BarWindow inherits Window {
                         font-size: 12px * Theme.text-scale;
                         color: Theme.accent-text;
                         vertical-alignment: center;
+                        accessible-role: none;
                     }
+
                     Text {
                         text: root.region-text;
-                        font-size: Theme.caption;
+                        font-size: Theme.t-small;
                         color: Theme.label;
                         vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
                     }
-                    Chip {
-                            text: "Whole screen";
-                        clicked => { root.region-clear(); }
+
+                    TrayChip {
+                        text: "Whole screen";
+                        ringed: root.ring == 30;
+                        clicked => {
+                            root.region-clear();
+                        }
                     }
                 }
-            }
-        }
 
-        if root.status-text != "": Plate {
-            height: status.preferred-height + 2 * Theme.sp-2;
-            status := Text {
-                x: Theme.sp-4;
-                width: parent.width - 2 * Theme.sp-4;
-                text: root.status-text;
-                font-size: Theme.caption;
-                color: Theme.label-2;
-                wrap: word-wrap;
-                vertical-alignment: center;
-            }
-        }
+                // One question's model, chosen with @.
+                if !root.has-menu && root.model-name != "": HorizontalLayout {
+                    spacing: Theme.sp-2;
+                    Text {
+                        text: root.model-name + " answers this one";
+                        font-size: Theme.t-small;
+                        color: Theme.label-2;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
 
-        if root.notice-text != "": Plate {
-            height: max(notice-row.preferred-height, 44px * Theme.text-scale);
-            background: root.notice-nudge ? Theme.raised : Theme.base;
-            notice-row := HorizontalLayout {
-                padding-left: Theme.sp-4;
-                padding-right: Theme.sp-2;
-                padding-top: Theme.sp-2;
-                padding-bottom: Theme.sp-2;
-                spacing: Theme.sp-3;
-                Text {
-                    text: Glyph.info;
-                    font-family: Theme.icons;
-                    font-size: 14px * Theme.text-scale;
-                    color: Theme.accent-text;
-                    vertical-alignment: center;
+                    TrayChip {
+                        text: "Use the usual model";
+                        ringed: root.ring == 3;
+                        clicked => {
+                            root.model-chip-clicked();
+                        }
+                    }
                 }
-                Text {
-                    text: root.notice-text;
-                    font-size: Theme.caption;
-                    color: Theme.label;
+
+                if !root.has-menu && root.target-text != "": HorizontalLayout {
+                    spacing: Theme.sp-2;
+                    Text {
+                        text: root.target-text;
+                        font-size: Theme.t-small;
+                        color: Theme.label-2;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+
+                    TrayChip {
+                        text: "New conversation";
+                        ringed: root.ring == 2;
+                        clicked => {
+                            root.target-new();
+                        }
+                    }
+                }
+
+                if !root.has-menu && root.has-examples: VerticalLayout {
+                    spacing: Theme.sp-2;
+                    for ex[i] in root.examples: HorizontalLayout {
+                        alignment: start;
+                        TrayChip {
+                            text: ex;
+                            ringed: root.ring == 10 + i;
+                            clicked => {
+                                root.example-clicked(i);
+                            }
+                        }
+                    }
+                }
+
+                if !root.has-menu && root.hint-text != "": Text {
+                    text: root.hint-text;
+                    font-size: Theme.t-caption;
+                    color: Theme.label-3;
                     wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                if root.notice-button != "": Button {
-                    text: root.notice-button;
-                    prominent: true;
-                    clicked => { root.notice-clicked(); }
                 }
             }
         }
-    }
-
     }
 
     // ------------------------------------------------------------ hud
-    if root.mode == "hud": Rectangle {
-        border-radius: Theme.r-card;
-        background: root.hud-snapped ? Theme.raised : Theme.base;
-        border-width: root.hud-snapped ? 2px : 0px;
-        border-color: Theme.accent;
+    // Glass (slot 3): the card that stands in for the bar while it is being
+    // placed. A snap shows as a wash, not a line.
+    // Kept, never inside `if`: a surface that is dropped cannot say its
+    // slot is free (glass.slint).
+    GlassSurface {
+        slot: 3;
+        on: root.mode == "hud";
+        visible: root.mode == "hud";
+        x: root.m;
+        y: root.m;
+        width: root.width - 2 * root.m;
+        height: root.height - 2 * root.m;
+        radius: Theme.r-card;
+
+        Rectangle {
+            border-radius: Theme.r-card;
+            background: root.hud-snapped ? Theme.accent-wash : transparent;
+            animate background { duration: Theme.fast; easing: Motion.ease-out; }
+        }
 
         TouchArea {
             mouse-cursor: move;
@@ -560,25 +900,40 @@ export component BarWindow inherits Window {
             spacing: Theme.sp-2;
             alignment: center;
             Text {
-                text: "Input bar";
+                text: "Move the bar";
                 font-size: Theme.title;
                 font-weight: 600;
                 color: Theme.label;
             }
+
             Text {
-                text: "Drag anywhere, or use the arrow keys. It snaps to screen edges and corners. Enter saves.";
+                text: "Drag it, or use the arrow keys. It snaps to screen edges and corners. Enter keeps the new place, Esc puts it back.";
                 font-size: Theme.caption;
                 color: Theme.label-2;
                 wrap: word-wrap;
             }
+
             HorizontalLayout {
                 alignment: end;
                 Button {
                     text: "Done";
                     prominent: true;
-                    clicked => { root.hud-done(); }
+                    clicked => {
+                        root.hud-done();
+                    }
                 }
             }
         }
     }
+
+    // What was last announced, for a screen reader that asks the window.
+    Rectangle {
+        width: 0;
+        height: 0;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.said;
+    }
+
+    // Tooltips, over everything and kept inside the stage.
+    TipLayer { }
 }
