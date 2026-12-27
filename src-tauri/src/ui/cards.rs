@@ -213,6 +213,7 @@ impl AgentsPage {
         let (ui, hwnd) = super::create(spec, AgentsWindow::new)?;
         // glass lane: this window's GlassSurfaces get their plates.
         super::glass::attach(&ui, hwnd);
+        super::glass::is_card(hwnd);
         let page = Rc::new_cyclic(|me| AgentsPage {
             me: me.clone(),
             hwnd,

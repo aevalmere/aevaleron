@@ -68,6 +68,9 @@ struct WinGlass {
     /// goes back to the thread to be written again (backdrop::give_back).
     bufs: RefCell<[Shown; SLOTS]>,
     shown: Cell<bool>,
+    /// An agent card: once it has settled, what is behind it is looked at
+    /// less often (backdrop::set_surfaces).
+    card: Cell<bool>,
     /// The tone of the plates the page shows, and of its words.
     tone: Cell<Tone>,
     /// Puts the page's words in a tone.
@@ -217,10 +220,18 @@ where
         held: RefCell::new(std::array::from_fn(|_| None)),
         bufs: RefCell::new(std::array::from_fn(|_| (None, None))),
         shown: Cell::new(platform::is_visible(hwnd)),
+        card: Cell::new(false),
         set_instant,
         set_contrast,
     });
     WINS.with(|m| m.borrow_mut().insert(hwnd, w));
+}
+
+/// Says a window is an agent card, right after `attach`.
+pub fn is_card(hwnd: isize) {
+    if let Some(w) = win(hwnd) {
+        w.card.set(true);
+    }
 }
 
 /// A GlassSurface said where it is, or that it is not shown (None).
@@ -372,7 +383,8 @@ fn work_out(w: &Rc<WinGlass>) {
     if shooting() {
         return;
     }
-    backdrop::set_surfaces(w.hwnd, if w.shown.get() { list } else { Vec::new() });
+    let list = if w.shown.get() { list } else { Vec::new() };
+    backdrop::set_surfaces(w.hwnd, list, w.card.get());
 }
 
 /// Whether two specs are the same shape of the same glass: everything but
@@ -477,7 +489,7 @@ pub fn window_shown(hwnd: isize, shown: bool) {
     if shown {
         work_out(&w);
     } else {
-        backdrop::set_surfaces(hwnd, Vec::new());
+        backdrop::set_surfaces(hwnd, Vec::new(), false);
         for slot in 0..SLOTS {
             w.bufs.borrow_mut()[slot] = (None, None);
             if w.held.borrow_mut()[slot].take().is_some()
@@ -508,7 +520,7 @@ pub fn window_resized(hwnd: isize) {
 pub fn window_gone(hwnd: isize) {
     let had = WINS.with(|m| m.try_borrow_mut().ok().and_then(|mut m| m.remove(&hwnd)));
     if had.is_some() {
-        backdrop::set_surfaces(hwnd, Vec::new());
+        backdrop::set_surfaces(hwnd, Vec::new(), false);
         SHOT.with(|s| {
             if let Ok(mut s) = s.try_borrow_mut() {
                 if let Some(s) = s.as_mut() {
@@ -648,7 +660,7 @@ pub fn shot_desktop(desktop: Option<ShotDesktop>) {
         (w.set_instant)(on);
         (w.set_contrast)(contrast);
         if on {
-            backdrop::set_surfaces(w.hwnd, Vec::new());
+            backdrop::set_surfaces(w.hwnd, Vec::new(), false);
         } else {
             work_out(&w);
         }
@@ -832,6 +844,7 @@ mod tests {
             held: RefCell::new(std::array::from_fn(|_| None)),
             bufs: RefCell::new(std::array::from_fn(|_| (None, None))),
             shown: Cell::new(false),
+            card: Cell::new(false),
             tone: Cell::new(Tone::Dark),
             set_tone: Box::new(move |t| heard.borrow_mut().push(t)),
             set_instant: Box::new(|_| ()),

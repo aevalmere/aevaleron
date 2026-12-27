@@ -36,6 +36,15 @@ the engine's own pictures to C:/ct/native/shots/glass.
 - A token that words use cannot be softened without the glass turning milkier: the limits follow `label-3`.
 - `GlassFade` needs an opaque window: a see-through plate drawn twice would double its edge.
 
+## How often it looks
+
+Measured in looks (screen grabs) by `pace`, `card_pace` and `asleep` in `src/backdrop.rs`. The bar and reading windows:
+10 a second after our own event, then 2, or 4 while something moves behind thin glass. An agent card alone: the same for
+10 s, then one every 2 s, or every 1 s while something moves; 2 a second for 5 s after another app comes to the front
+(`glance`, from `platform::keeper_pass`). After 2 minutes without input, any window: one every 30 s, with the return
+noticed within a second. Not covered: with the floating button on, or the bar open, a card keeps the bar's pace; and
+where Windows gives no foreground hook, an app switch reaches a settled card only at its next look.
+
 ## Not checked
 
 A shown window on a real desktop: the turn of tone while something moves behind, and how the 700 ms hold feels.

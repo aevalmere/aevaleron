@@ -1620,6 +1620,8 @@ fn keeper_pass() {
         return;
     };
     f();
+    // Another app at the front is another picture behind the glass.
+    crate::backdrop::glance();
     let (left, next) = keeper_after(KEEP_LEFT.with(Cell::get), every);
     KEEP_LEFT.with(|l| l.set(left));
     if let Some(wait) = next {

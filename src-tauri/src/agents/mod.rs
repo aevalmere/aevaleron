@@ -1098,6 +1098,11 @@ pub fn nobody_here() -> bool {
     native::idle_ms() >= AWAY_AFTER_MS
 }
 
+/// How long since somebody touched the keyboard or the mouse.
+pub fn idle_for() -> Duration {
+    Duration::from_millis(native::idle_ms())
+}
+
 /// Whether anything is at work: a busy session, an open watched app, or an
 /// agent's hold. Each of them keeps the PC awake, the screen on and the lid
 /// from sleeping it, as the settings say.

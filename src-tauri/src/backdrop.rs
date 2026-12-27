@@ -13,7 +13,11 @@
 //! under that window's surfaces, about ten times a second just after a show
 //! or a move, easing down to twice a second (four times while something
 //! keeps changing behind thin glass), and it makes plates again only when
-//! the grab's fingerprint, the window's place or a surface changed.
+//! the grab's fingerprint, the window's place or a surface changed. An
+//! agent card that has sat for ten seconds is looked behind every two
+//! seconds (one while something changes there), and at once when another
+//! app comes to the front (`glance`). With nobody at the PC any window is
+//! looked behind every thirty seconds, until somebody is back.
 //!
 //! The tone (light glass or dark) is decided here too, once a look for each
 //! window, from the mean brightness behind its surfaces (`Toned`). It
@@ -516,8 +520,61 @@ fn pace(since: Duration, moving: bool, thin: bool) -> Duration {
     Duration::from_millis(ms.min(most) as u64)
 }
 
+/// A card that has been up and left alone this long has settled.
+const SETTLED: Duration = Duration::from_secs(10);
+
+/// How long an app that came to the front may take to settle there.
+const SWITCHING: Duration = Duration::from_secs(5);
+
+/// How long to wait before the next look when agent cards are the only
+/// glass on screen. A card can stay up for hours, over a terminal that
+/// never stops printing, so once it has settled what moves behind it is
+/// followed once a second and a still desktop every other second.
+///
+/// `switched` is how long ago another app came to the front. An app may
+/// still be drawing itself then, or not yet be known for a private one, so
+/// for a few seconds the looks stay at two a second.
+fn card_pace(since: Duration, switched: Duration, moving: bool) -> Duration {
+    if since < SETTLED {
+        pace(since, moving, true)
+    } else if switched < SWITCHING {
+        Duration::from_millis(500)
+    } else if moving {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+/// Nobody has touched the PC for this long. Longer than the measure a
+/// card's countdown pauses by (agents::nobody_here, 20 s): somebody who
+/// reads an answer, or watches a video or an agent's output beside a
+/// card, touches nothing either, and would see the glass stand still.
+const GONE: Duration = Duration::from_secs(120);
+
+/// Whether nobody is here, as far as the glass goes.
+fn away() -> bool {
+    crate::agents::idle_for() >= GONE
+}
+
+/// Between looks while nobody is here (see `away`).
+const AWAY: Duration = Duration::from_secs(30);
+
+/// How soon somebody coming back is noticed. Asking costs one call to
+/// Windows and no grab.
+const BACK: Duration = Duration::from_secs(1);
+
+/// Whether looks nearly stop: nobody is here, and none of our own windows
+/// showed, moved or changed in the last seconds. (A card that arrives
+/// while nobody is here still gets its glass as it slides in.)
+fn asleep(nobody: bool, since: Duration) -> bool {
+    nobody && since >= Duration::from_secs(3)
+}
+
 struct Job {
     surfaces: Vec<Surface>,
+    /// An agent card, which may stay up for hours (see `card_pace`).
+    card: bool,
     /// A surface changed, or the window moved: make its plates again
     /// whatever the grab's fingerprint says.
     dirty: bool,
@@ -528,6 +585,8 @@ struct Shared {
     /// The windows with glass on screen.
     wins: HashMap<isize, Job>,
     wake: bool,
+    /// Look once now, without going back to the fast pace.
+    glance: bool,
     started: bool,
 }
 
@@ -559,7 +618,8 @@ fn shared() -> Guard {
 
 /// The glass surfaces a window shows now (UI thread). An empty list means
 /// none: the window hid, or went. With no window left the thread sleeps.
-pub fn set_surfaces(hwnd: isize, surfaces: Vec<Surface>) {
+/// `card` is whether the window is an agent card.
+pub fn set_surfaces(hwnd: isize, surfaces: Vec<Surface>, card: bool) {
     let mut s = shared();
     if surfaces.is_empty() {
         if s.wins.remove(&hwnd).is_none() {
@@ -577,6 +637,7 @@ pub fn set_surfaces(hwnd: isize, surfaces: Vec<Surface>) {
                     hwnd,
                     Job {
                         surfaces,
+                        card,
                         dirty: true,
                     },
                 );
@@ -606,6 +667,18 @@ pub fn nudge(hwnd: isize) {
     };
     job.dirty = true;
     s.wake = true;
+    drop(s);
+    CHANGED.notify_all();
+}
+
+/// Another app came to the front: what is behind the glass is probably
+/// different now, however slow the pace is.
+pub fn glance() {
+    let mut s = shared();
+    if s.wins.is_empty() {
+        return;
+    }
+    s.glance = true;
     drop(s);
     CHANGED.notify_all();
 }
@@ -694,15 +767,21 @@ fn looks() {
     let mut last_tier = "";
     let mut active = Instant::now();
     let mut moved: Option<Instant> = None;
+    let mut switched = Instant::now();
     let mut next = Instant::now();
     let mut retry_at: Option<Instant> = None;
     let mut last_pass: Option<Instant> = None;
+    // Nobody is here: `next` is far off, and somebody coming back is
+    // watched for meanwhile.
+    let mut dozing = false;
     // Kept from look to look, so a look allocates no pixel buffer: the
     // screen copy, its shrunk picture and the engine's working planes.
     let mut grabber = Grabber::new();
     let mut backdrop = Backdrop::default();
     let mut ws = Workspace::default();
     loop {
+        // Whether agent cards are all the glass there is on screen.
+        let cards;
         let jobs: Vec<(isize, Vec<Surface>, bool)> = {
             let mut s = shared();
             loop {
@@ -710,6 +789,7 @@ fn looks() {
                     // Nothing on screen: nothing to do until a window shows,
                     // and nothing kept for it but the small pictures.
                     s.wake = false;
+                    s.glance = false;
                     seen.clear();
                     tones.clear();
                     grabber.release();
@@ -718,20 +798,34 @@ fn looks() {
                     continue;
                 }
                 let now = Instant::now();
-                if s.wake || now >= next {
+                if s.wake || s.glance || now >= next {
                     break;
                 }
+                let wait = next - now;
                 let (g, _) = CHANGED
-                    .wait_timeout(s.0, next - now)
+                    .wait_timeout(s.0, if dozing { wait.min(BACK) } else { wait })
                     .unwrap_or_else(|e| e.into_inner());
                 s = Guard(g);
+                if dozing && !away() {
+                    // Somebody is back: as if the window had just shown.
+                    // Grabs that failed meanwhile (a locked PC) are tried
+                    // again now, not at the next half minute.
+                    dozing = false;
+                    s.wake = true;
+                    retry_at = retry_at.map(|_| Instant::now());
+                }
             }
             // Only our own events (a show, a move, a resize, a setting)
-            // bring the fast pace back.
+            // and somebody coming back bring the fast pace back.
             if s.wake {
                 active = Instant::now();
             }
+            if s.glance {
+                switched = Instant::now();
+            }
             s.wake = false;
+            s.glance = false;
+            cards = s.wins.values().all(|j| j.card);
             s.wins
                 .iter_mut()
                 .map(|(h, j)| (*h, j.surfaces.clone(), std::mem::take(&mut j.dirty)))
@@ -777,6 +871,9 @@ fn looks() {
         }
         let live = tier == "live" || (probing && Facts { fails: 0, ..facts }.tier() == "live");
         let (mut saw, mut failed, mut thin) = (false, false, false);
+        // A window wants the other tone and turned too recently: it is
+        // looked at again as soon as it may, whatever the pace.
+        let mut owed = false;
         for (hwnd, mut surfaces, dirty) in jobs {
             thin |= surfaces
                 .iter()
@@ -808,6 +905,7 @@ fn looks() {
                         });
                         let want = tone_behind(toned.tone, &surfaces, &backdrop, origin);
                         now.tone = toned.turn(want, Instant::now());
+                        owed |= now.tone != want;
                         for s in &mut surfaces {
                             s.spec.tone = now.tone;
                         }
@@ -840,9 +938,27 @@ fn looks() {
             FAILS.store(counted, Ordering::Relaxed);
         }
         let moving = moved.is_some_and(|t| t.elapsed() < MOVING);
+        let since = active.elapsed();
+        // The try after a run of failures worked: the next look tells the
+        // pages and takes the usual pace.
+        let healed = probing && saw;
+        dozing = !facts.settled() && !healed && !owed && asleep(away(), since);
         next = Instant::now()
-            + if live && !probing {
-                pace(active.elapsed(), moving, thin)
+            + if healed {
+                Duration::from_millis(100)
+            } else if dozing {
+                AWAY
+            } else if live && !probing {
+                let wait = if cards {
+                    card_pace(since, switched.elapsed(), moving)
+                } else {
+                    pace(since, moving, thin)
+                };
+                if owed {
+                    wait.min(TONE_HOLD)
+                } else {
+                    wait
+                }
             } else if facts.settled() {
                 // Solid until a setting changes, and that wakes us.
                 Duration::from_secs(3600)
@@ -1044,6 +1160,36 @@ mod tests {
         // Just after our own show or move it is still ten.
         assert_eq!(pace(ms(200), true, true), ms(100));
         assert_eq!(pace(ms(200), true, false), ms(100));
+    }
+
+    #[test]
+    fn a_card_left_up_is_looked_behind_far_less() {
+        let ms = Duration::from_millis;
+        let long = ms(3_600_000);
+        // As it arrives it is as quick as any other thin glass.
+        for since in [0, 900, 2000, 3000, 9999] {
+            for moving in [false, true] {
+                let any = pace(ms(since), moving, true);
+                assert_eq!(card_pace(ms(since), long, moving), any);
+            }
+        }
+        // Settled: a caret or a log behind it used to hold it at four
+        // looks a second for as long as it was up.
+        assert_eq!(card_pace(SETTLED, long, true), ms(1000));
+        assert_eq!(card_pace(long, long, true), ms(1000));
+        assert_eq!(card_pace(SETTLED, long, false), ms(2000));
+        // Another app has just come to the front.
+        assert_eq!(card_pace(long, ms(250), false), ms(500));
+        assert_eq!(card_pace(long, SWITCHING, false), ms(2000));
+    }
+
+    #[test]
+    fn looks_nearly_stop_only_when_nobody_is_here() {
+        let s = Duration::from_secs;
+        assert!(asleep(true, s(3)));
+        assert!(!asleep(false, s(36_000)));
+        // A card that arrives while nobody is here still gets its glass.
+        assert!(!asleep(true, s(1)));
     }
 
     #[test]
