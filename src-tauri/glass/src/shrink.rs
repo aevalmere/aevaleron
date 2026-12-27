@@ -82,6 +82,26 @@ impl Backdrop {
         self.rgb[y * self.cols + x]
     }
 
+    /// The sum of the greys of the cells under a rect given in screen
+    /// pixels, and how many cells that is: what the tone is decided from.
+    /// Zero cells where the rect is off the grab.
+    pub fn brightness(&self, x: i32, y: i32, width: u32, height: u32) -> (u64, u64) {
+        let span = |from: i32, len: u32, cells: usize| {
+            let cell = |v: i64| v.div_euclid(CELL as i64).clamp(0, cells as i64) as usize;
+            let from = i64::from(from);
+            cell(from)..cell(from + i64::from(len) + CELL as i64 - 1)
+        };
+        let xs = span(x.saturating_sub(self.x), width, self.cols);
+        let ys = span(y.saturating_sub(self.y), height, self.rows);
+        let mut sum = 0u64;
+        for cy in ys.clone() {
+            for p in &self.rgb[cy * self.cols..][xs.clone()] {
+                sum += (54 * u64::from(p[0]) + 183 * u64::from(p[1]) + 19 * u64::from(p[2])) >> 8;
+            }
+        }
+        (sum, (xs.len() * ys.len()) as u64)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cols == 0 || self.rows == 0
     }

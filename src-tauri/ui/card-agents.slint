@@ -137,8 +137,8 @@ export component AgentsWindow inherits Window {
         // The pointer is on it: a little more light.
         Rectangle {
             border-radius: Theme.r-card;
-            background: #ffffff;
-            opacity: root.hover ? 0.28 : 0;
+            background: Theme.glow;
+            opacity: root.hover ? 1 : 0;
             animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
         }
 

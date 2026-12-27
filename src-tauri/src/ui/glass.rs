@@ -6,6 +6,10 @@
 //! surface changes size, the liquid amount, the tier or the scale changes,
 //! and it frees the plates when the window hides.
 //!
+//! The page's own tone (Theme.dark) is set here and nowhere else: each
+//! plate says which tone it was made in, and the words turn in the same
+//! turn of the UI thread as the plates, so in the same frame.
+//!
 //! A page's constructor calls `attach` once; after that the page only has
 //! to wrap a surface in GlassSurface.
 
@@ -13,10 +17,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use aeval_glass::{Backdrop, Kind, Spec};
+use aeval_glass::{Backdrop, Kind, Spec, Tone};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
-use super::{Glass, GlassPlate};
+use super::{Glass, GlassPlate, Theme};
 use crate::backdrop::{self, Rendered, Source, Surface};
 use crate::shell::platform;
 use crate::shell::sys::Contrast;
@@ -64,6 +68,10 @@ struct WinGlass {
     /// goes back to the thread to be written again (backdrop::give_back).
     bufs: RefCell<[Shown; SLOTS]>,
     shown: Cell<bool>,
+    /// The tone of the plates the page shows, and of its words.
+    tone: Cell<Tone>,
+    /// Puts the page's words in a tone.
+    set_tone: Box<dyn Fn(Tone)>,
     /// Turns the page's 120 ms crossfade off (shots) or back on.
     set_instant: Box<dyn Fn(bool)>,
     /// Hands the page the contrast theme's colours, or None for its own.
@@ -113,6 +121,10 @@ fn colour(c: [u8; 3]) -> slint::Color {
 thread_local! {
     static WINS: RefCell<HashMap<isize, Rc<WinGlass>>> = RefCell::new(HashMap::new());
     static SHOT: RefCell<Option<Shot>> = const { RefCell::new(None) };
+    /// The tone the last window turned to, which a new one starts in: what
+    /// is behind it is most likely the same desktop, and it would otherwise
+    /// open as a sheet of light paper for the moment before its first plate.
+    static LAST_TONE: Cell<Option<Tone>> = const { Cell::new(None) };
 }
 
 fn win(hwnd: isize) -> Option<Rc<WinGlass>> {
@@ -127,6 +139,21 @@ fn all() -> Vec<Rc<WinGlass>> {
     })
 }
 
+/// The tone a new window opens in: the last one any window had, else the
+/// one Windows' own theme suggests. Paper (no live glass) is light.
+fn first_tone() -> Tone {
+    if cfg!(test) || backdrop::tier() != "live" {
+        return Tone::Light;
+    }
+    LAST_TONE.with(Cell::get).unwrap_or_else(|| {
+        if crate::shell::sys::dark_mode() {
+            Tone::Dark
+        } else {
+            Tone::Light
+        }
+    })
+}
+
 fn shooting() -> bool {
     SHOT.with(|s| s.borrow().is_some())
 }
@@ -136,6 +163,7 @@ fn shooting() -> bool {
 pub fn attach<T: ComponentHandle + 'static>(ui: &T, hwnd: isize)
 where
     for<'a> Glass<'a>: slint::Global<'a, T>,
+    for<'a> Theme<'a>: slint::Global<'a, T>,
 {
     let model = Rc::new(VecModel::from(vec![GlassPlate::default(); SLOTS]));
     let g = ui.global::<Glass>();
@@ -171,9 +199,19 @@ where
         g.set_high_contrast(c.is_some());
     });
     set_contrast(contrast_now());
+    let weak = ui.as_weak();
+    let set_tone = Box::new(move |tone: Tone| {
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Theme>().set_dark(tone == Tone::Dark);
+        }
+    });
+    let tone = first_tone();
+    set_tone(tone);
     let w = Rc::new(WinGlass {
         hwnd,
         model,
+        tone: Cell::new(tone),
+        set_tone,
         told: RefCell::new([None; SLOTS]),
         surfaces: RefCell::new(Vec::new()),
         held: RefCell::new(std::array::from_fn(|_| None)),
@@ -219,6 +257,14 @@ fn edge(v: f32, scale: f32) -> i32 {
     (v * scale).round() as i32
 }
 
+/// Whether a surface is past the pixel budget and shows paper.
+fn too_large(t: &Told, scale: f32) -> bool {
+    // In 64 bits: a page can report anything, and `edge` saturates.
+    let long = |a: f32, b: f32| i64::from(edge(a + b, scale)) - i64::from(edge(a, scale));
+    let (w, h) = (long(t.x, t.w), long(t.y, t.h));
+    w > 0 && h > 0 && w.saturating_mul(h) > MOST_PIXELS
+}
+
 /// One surface in device pixels, for a window of `client` pixels.
 fn surface(
     slot: usize,
@@ -233,16 +279,19 @@ fn surface(
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    // In 64 bits: a page can report anything, and `edge` saturates.
-    let (w, h) = (i64::from(x1) - i64::from(x0), i64::from(y1) - i64::from(y0));
-    if w.saturating_mul(h) > MOST_PIXELS {
+    if too_large(t, scale) {
         return None;
     }
+    // In an opaque window the surface that fills it is square (DWM rounds
+    // the window). One with corners of its own is a pane on that one, a
+    // menu: it is cut to its shape and brings its shadow, as in a
+    // see-through window.
+    let shaped = layered || t.radius > 0.0;
     // The shadow gets what room the window has round the surface, up to
-    // BLEED. An opaque window's shadow is DWM's.
+    // BLEED. The shadow of an opaque window itself is DWM's.
     let want = (BLEED * scale).ceil() as i32;
     let room = |have: i32| -> u32 {
-        if layered {
+        if shaped {
             have.clamp(0, want) as u32
         } else {
             0
@@ -261,7 +310,9 @@ fn surface(
             height: (y1 - y0) as u32,
             radius: t.radius.max(0.0) * scale,
             kind: if t.thick { Kind::Thick } else { Kind::Thin },
-            opaque: !layered,
+            // The page's own: work_out fills it in.
+            tone: Tone::Light,
+            opaque: !shaped,
             bleed,
             room: bleed,
             k,
@@ -278,12 +329,30 @@ fn work_out(w: &Rc<WinGlass>) {
     let client = platform::client_px(w.hwnd);
     let layered = platform::is_layered(w.hwnd);
     let k = backdrop::intensity() as f32;
+    // A window with a surface past the budget is a sheet of paper, and
+    // paper is light. No plate will arrive to turn the page back, so it
+    // turns here, and nothing else on it is glass either: a menu's plate
+    // would bring a tone of its own.
+    let paper = w
+        .told
+        .borrow()
+        .iter()
+        .flatten()
+        .any(|t| too_large(t, scale));
+    if paper && w.tone.replace(Tone::Light) != Tone::Light {
+        (w.set_tone)(Tone::Light);
+    }
     let list: Vec<Surface> = w
         .told
         .borrow()
         .iter()
         .enumerate()
+        .filter(|_| !paper)
         .filter_map(|(slot, t)| surface(slot, t.as_ref()?, scale, client, layered, k))
+        .map(|mut s| {
+            s.spec.tone = w.tone.get();
+            s
+        })
         .collect();
     // A surface that has no plate any more (it grew past the budget) does
     // not keep its old one.
@@ -307,16 +376,38 @@ fn work_out(w: &Rc<WinGlass>) {
 }
 
 /// Whether two specs are the same shape of the same glass: everything but
-/// the shadow's margin.
+/// the shadow's margin and the tone, which the plate brings with it.
 fn same_shape(a: &Spec, b: &Spec) -> bool {
-    Spec {
+    let bare = |s: &Spec| Spec {
         bleed: [0; 4],
         room: [0; 4],
-        ..*a
-    } == Spec {
-        bleed: [0; 4],
-        room: [0; 4],
-        ..*b
+        tone: Tone::Light,
+        ..*s
+    };
+    bare(a) == bare(b)
+}
+
+/// The page takes the tone of the plates that are about to land. A plate
+/// still up in the other tone, with no new one in this batch, goes: that
+/// surface shows its paper, which is in the new tone, until its own plate
+/// comes. Light words never stand on a light plate.
+fn turn_tone(w: &WinGlass, plates: &[Rendered]) {
+    let Some(tone) = plates.first().map(|p| p.spec.tone) else {
+        return;
+    };
+    LAST_TONE.with(|t| t.set(Some(tone)));
+    if w.tone.replace(tone) == tone {
+        return;
+    }
+    (w.set_tone)(tone);
+    for s in w.surfaces.borrow_mut().iter_mut() {
+        s.spec.tone = tone;
+    }
+    for slot in 0..SLOTS {
+        w.held.borrow_mut()[slot] = None;
+        if w.model.row_data(slot).is_some_and(|p| p.w > 0.0) {
+            w.model.set_row_data(slot, GlassPlate::default());
+        }
     }
 }
 
@@ -330,6 +421,7 @@ pub fn deliver(hwnd: isize, plates: Vec<Rendered>) {
     }
     let scale = platform::scale_of(hwnd);
     let layered = platform::is_layered(hwnd);
+    turn_tone(&w, &plates);
     for p in plates {
         // A plate for a shape the surface no longer has is dropped: a newer
         // one is on its way. One whose shape still holds is drawn even if
@@ -603,7 +695,7 @@ pub fn shot_flush() {
     let mut ws = aeval_glass::Workspace::default();
     for w in all() {
         work_out(&w);
-        let list = w.surfaces.borrow().clone();
+        let mut list = w.surfaces.borrow().clone();
         let plates = SHOT.with(|s| {
             let s = s.borrow();
             let shot = s.as_ref()?;
@@ -613,6 +705,14 @@ pub fn shot_flush() {
                 None if live => Source::Live(&shot.backdrop, origin),
                 None => Source::Solid,
             };
+            // The tone as the thread decides it, from the same picture.
+            let tone = match source {
+                Source::Live(b, _) => backdrop::tone_behind(w.tone.get(), &list, b, origin),
+                _ => Tone::Light,
+            };
+            for s in &mut list {
+                s.spec.tone = tone;
+            }
             Some(backdrop::render_with(&mut ws, &list, source))
         });
         if let Some(plates) = plates {
@@ -697,7 +797,10 @@ mod tests {
     fn an_opaque_window_has_no_bleed() {
         let s = surface(
             2,
-            &told(0.0, 0.0, 300.0, 200.0),
+            &Told {
+                radius: 0.0,
+                ..told(0.0, 0.0, 300.0, 200.0)
+            },
             1.0,
             (300, 200),
             false,
@@ -707,6 +810,53 @@ mod tests {
         assert!(s.spec.opaque);
         assert_eq!(s.spec.bleed, [0; 4]);
         assert_eq!((s.slot, s.spec.k), (2, 0.5));
+        // A menu in it has corners, so it has its shape and its shadow,
+        // kept to the room the window has.
+        let menu = told(30.0, 40.0, 250.0, 100.0);
+        let s = surface(1, &menu, 1.0, (300, 200), false, 0.5).unwrap();
+        assert!(!s.spec.opaque);
+        assert_eq!(s.spec.bleed, [24, 24, 20, 24]);
+    }
+
+    #[test]
+    fn a_window_too_large_for_glass_is_light_paper() {
+        // Dark glass, then maximised on a 2560 x 1440 screen: no plate will
+        // ever come to turn its tone, so it stayed a dark sheet for good.
+        let turned = Rc::new(RefCell::new(Vec::new()));
+        let heard = turned.clone();
+        let w = Rc::new(WinGlass {
+            hwnd: 0,
+            model: Rc::new(VecModel::from(vec![GlassPlate::default(); SLOTS])),
+            told: RefCell::new([None; SLOTS]),
+            surfaces: RefCell::new(Vec::new()),
+            held: RefCell::new(std::array::from_fn(|_| None)),
+            bufs: RefCell::new(std::array::from_fn(|_| (None, None))),
+            shown: Cell::new(false),
+            tone: Cell::new(Tone::Dark),
+            set_tone: Box::new(move |t| heard.borrow_mut().push(t)),
+            set_instant: Box::new(|_| ()),
+            set_contrast: Box::new(|_| ()),
+        });
+        // While it fits, the tone is the plates' business.
+        let fits = told(0.0, 0.0, 1200.0, 800.0);
+        w.told.borrow_mut()[0] = Some(fits);
+        w.told.borrow_mut()[1] = Some(told(20.0, 20.0, 200.0, 100.0));
+        work_out(&w);
+        assert_eq!(w.surfaces.borrow().len(), 2);
+        assert_eq!(w.tone.get(), Tone::Dark);
+        assert!(turned.borrow().is_empty());
+        // Too large: paper, in the light tone, menu and all, said once.
+        w.told.borrow_mut()[0] = Some(told(0.0, 0.0, 2560.0, 1440.0));
+        work_out(&w);
+        work_out(&w);
+        assert!(w.surfaces.borrow().is_empty());
+        assert_eq!(w.tone.get(), Tone::Light);
+        assert_eq!(*turned.borrow(), [Tone::Light]);
+        // Back to a size that has glass: surfaces again, from light.
+        w.told.borrow_mut()[0] = Some(fits);
+        work_out(&w);
+        assert_eq!(w.surfaces.borrow().len(), 2);
+        assert_eq!(w.surfaces.borrow()[0].spec.tone, Tone::Light);
     }
 
     #[test]
@@ -877,6 +1027,8 @@ mod whole_path {
 
     thread_local! {
         static UP: RefCell<Vec<Box<dyn std::any::Any>>> = const { RefCell::new(Vec::new()) };
+        /// Whether the words of the window that is up are in the dark tone.
+        static WORDS: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
     }
 
     fn open<T: ComponentHandle + 'static>(
@@ -900,8 +1052,14 @@ mod whole_path {
         };
         let (ui, hwnd) = crate::ui::create(spec, new).expect("the window");
         attach(&ui, hwnd);
+        let weak = ui.as_weak();
+        WORDS.with(|w| {
+            *w.borrow_mut() = Some(Box::new(move || {
+                weak.upgrade()
+                    .is_some_and(|ui| ui.global::<Theme>().get_dark())
+            }));
+        });
         let t = ui.global::<Theme>();
-        t.set_dark(false);
         t.set_text_scale(1.0);
         t.set_reduced_motion(false);
         (ui, hwnd)
@@ -983,6 +1141,34 @@ mod whole_path {
         enc.write_header()
             .and_then(|mut w| w.write_image_data(&out))
             .expect("the png's pixels");
+    }
+
+    /// UI thread: over a dark desktop and back over a bright one, the words
+    /// and every plate of the window are in the same tone the moment the
+    /// plates land, and a page themed again keeps it.
+    fn check_tone(what: &str, hwnd: isize) {
+        let (w, h) = (DESK.0 as usize, DESK.1 as usize);
+        for (grey, dark) in [(18u8, true), (240, false), (128, false), (30, true)] {
+            shot_desktop(Some(ShotDesktop {
+                width: DESK.0,
+                height: DESK.1,
+                rgba: [grey, grey, grey, 255].repeat(w * h),
+            }));
+            shot_flush();
+            let words = WORDS.with(|w| w.borrow().as_ref().is_some_and(|f| f()));
+            assert_eq!(words, dark, "{what} over {grey}: the words");
+            let win = win(hwnd).expect("the window is attached");
+            let held = win.held.borrow();
+            let plates: Vec<&Held> = held.iter().flatten().collect();
+            assert!(!plates.is_empty(), "{what} over {grey}: no plate");
+            for p in plates {
+                assert_eq!(
+                    p.spec.tone == Tone::Dark,
+                    words,
+                    "{what} over {grey}: a plate in the other tone"
+                );
+            }
+        }
     }
 
     /// UI thread: the window's surface drew the engine's plate, unscaled
@@ -1108,6 +1294,7 @@ mod whole_path {
                     std::thread::sleep(Duration::from_millis(60));
                     let d = picture.clone();
                     said.push(on_ui(move || check(what, scale, hwnd, &d, at)));
+                    on_ui(move || check_tone(what, hwnd));
                     on_ui(|| {
                         shot_desktop(None);
                         UP.with(|u| u.borrow_mut().clear());

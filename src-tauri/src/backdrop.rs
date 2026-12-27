@@ -15,6 +15,11 @@
 //! keeps changing behind thin glass), and it makes plates again only when
 //! the grab's fingerprint, the window's place or a surface changed.
 //!
+//! The tone (light glass or dark) is decided here too, once a look for each
+//! window, from the mean brightness behind its surfaces (`Toned`). It
+//! travels in each plate's spec, and ui::glass turns the page's words with
+//! the plate they came with.
+//!
 //! A look allocates no pixel buffer once the thread has warmed up: the grab
 //! lands in one kept DIB section (capture::gdi::Grabber), is shrunk into one
 //! kept backdrop, rendered with one kept workspace, and the plate is written
@@ -29,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use aeval_glass::{Backdrop, Behind, Plain, Spec, Workspace};
+use aeval_glass::{Backdrop, Behind, Plain, Spec, Tone, Workspace};
 use serde_json::{json, Value};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
@@ -398,6 +403,68 @@ fn spare(w: u32, h: u32) -> SharedPixelBuffer<Rgba8Pixel> {
     }
 }
 
+/// The tone for a window: light or dark by the mean brightness of what is
+/// behind its surfaces together, given the tone it has. With nothing of
+/// them on the grab it stays as it is.
+pub fn tone_behind(
+    now: Tone,
+    surfaces: &[Surface],
+    backdrop: &Backdrop,
+    origin: (i32, i32),
+) -> Tone {
+    let (mut sum, mut cells) = (0u64, 0u64);
+    for s in surfaces {
+        let (x, y) = (origin.0.saturating_add(s.x), origin.1.saturating_add(s.y));
+        let (a, n) = backdrop.brightness(x, y, s.spec.width, s.spec.height);
+        sum += a;
+        cells += n;
+    }
+    if cells == 0 {
+        now
+    } else {
+        now.next(sum as f32 / cells as f32)
+    }
+}
+
+/// A window's tone never changes twice within this long, whatever plays
+/// behind it.
+const TONE_HOLD: Duration = Duration::from_millis(700);
+
+/// A window's tone and when it last changed.
+#[derive(Clone, Copy)]
+struct Toned {
+    tone: Tone,
+    since: Option<Instant>,
+}
+
+impl Toned {
+    /// Takes the tone wanted now, unless the last change is too recent: a
+    /// later look asks again.
+    fn turn(&mut self, want: Tone, now: Instant) -> Tone {
+        let held = self
+            .since
+            .is_some_and(|t| now.saturating_duration_since(t) < TONE_HOLD);
+        if want != self.tone && !held {
+            self.tone = want;
+            self.since = Some(now);
+        }
+        self.tone
+    }
+}
+
+/// Whether two lists are the same surfaces, their tone aside: the thread
+/// decides that itself, so hearing its own decision back is no change.
+fn same_surfaces(a: &[Surface], b: &[Surface]) -> bool {
+    let bare = |s: &Surface| Surface {
+        spec: Spec {
+            tone: Tone::Light,
+            ..s.spec
+        },
+        ..*s
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bare(a) == bare(b))
+}
+
 /// The rect to grab for a window's surfaces: every shape and what the lens
 /// and the blur reach past it, in client pixels (x0, y0, x1, y1). The
 /// shadow's margin round a shape is not grabbed: a shadow shows nothing of
@@ -500,7 +567,7 @@ pub fn set_surfaces(hwnd: isize, surfaces: Vec<Surface>) {
         }
     } else {
         match s.wins.get_mut(&hwnd) {
-            Some(job) if job.surfaces == surfaces => return,
+            Some(job) if same_surfaces(&job.surfaces, &surfaces) => return,
             Some(job) => {
                 job.surfaces = surfaces;
                 job.dirty = true;
@@ -549,6 +616,7 @@ struct Seen {
     fingerprint: u64,
     origin: (i32, i32),
     live: bool,
+    tone: Tone,
 }
 
 /// Looks no closer together than this, however fast a window moves.
@@ -622,6 +690,7 @@ fn run() {
 
 fn looks() {
     let mut seen: HashMap<isize, Seen> = HashMap::new();
+    let mut tones: HashMap<isize, Toned> = HashMap::new();
     let mut last_tier = "";
     let mut active = Instant::now();
     let mut moved: Option<Instant> = None;
@@ -642,6 +711,7 @@ fn looks() {
                     // and nothing kept for it but the small pictures.
                     s.wake = false;
                     seen.clear();
+                    tones.clear();
                     grabber.release();
                     spares().clear();
                     s = Guard(CHANGED.wait(s.0).unwrap_or_else(|e| e.into_inner()));
@@ -674,6 +744,7 @@ fn looks() {
         }
         last_pass = Some(Instant::now());
         seen.retain(|h, _| jobs.iter().any(|(j, _, _)| j == h));
+        tones.retain(|h, _| jobs.iter().any(|(j, _, _)| j == h));
 
         // One more try after a run of failures, now and then. The tier the
         // pages hear stays solid until that try works, so it does not blip
@@ -706,7 +777,7 @@ fn looks() {
         }
         let live = tier == "live" || (probing && Facts { fails: 0, ..facts }.tier() == "live");
         let (mut saw, mut failed, mut thin) = (false, false, false);
-        for (hwnd, surfaces, dirty) in jobs {
+        for (hwnd, mut surfaces, dirty) in jobs {
             thin |= surfaces
                 .iter()
                 .any(|s| s.spec.kind == aeval_glass::Kind::Thin);
@@ -728,6 +799,18 @@ fn looks() {
                         saw = true;
                         now.fingerprint = backdrop.fingerprint();
                         now.origin = origin;
+                        // A window just shown starts from the tone it last
+                        // wore, which its page is still in.
+                        let worn = surfaces.first().map_or(Tone::Light, |s| s.spec.tone);
+                        let toned = tones.entry(hwnd).or_insert(Toned {
+                            tone: worn,
+                            since: None,
+                        });
+                        let want = tone_behind(toned.tone, &surfaces, &backdrop, origin);
+                        now.tone = toned.turn(want, Instant::now());
+                        for s in &mut surfaces {
+                            s.spec.tone = now.tone;
+                        }
                         if dirty || now != before {
                             let source = Source::Live(&backdrop, origin);
                             plates = Some(render_with(&mut ws, &surfaces, source));
@@ -736,6 +819,10 @@ fn looks() {
                 }
             }
             if !now.live && (dirty || before.live || !seen.contains_key(&hwnd)) {
+                // Paper is light, and so is the page on it.
+                for s in &mut surfaces {
+                    s.spec.tone = Tone::Light;
+                }
                 plates = Some(render_with(&mut ws, &surfaces, Source::solid()));
             }
             if now != before {
@@ -1090,6 +1177,7 @@ mod tests {
                 height: h,
                 radius: 12.0,
                 kind: Kind::Thin,
+                tone: Tone::Light,
                 opaque: false,
                 bleed: [bleed; 4],
                 room: [bleed; 4],
@@ -1147,6 +1235,62 @@ mod tests {
             .max()
             .unwrap();
         assert!(worst <= 2, "the cut grab is off by {worst} levels");
+    }
+
+    #[test]
+    fn the_tone_is_the_whole_window_s_and_does_not_flicker() {
+        let grey = |v: u8| Backdrop::from_rgba(&vec![v; 400 * 300 * 4], 400, 300, 0, 0);
+        let a = surface(0, 10, 10, 200, 60, 0);
+        let b = surface(1, 10, 100, 200, 60, 0);
+        let look = |now, v| tone_behind(now, &[a, b], &grey(v), (20, 20));
+        assert_eq!(look(Tone::Light, 20), Tone::Dark);
+        assert_eq!(look(Tone::Dark, 235), Tone::Light);
+        // Round the middle it stays what it was, either way.
+        for v in [112, 125, 128, 131, 143] {
+            assert_eq!(look(Tone::Light, v), Tone::Light, "{v}");
+            assert_eq!(look(Tone::Dark, v), Tone::Dark, "{v}");
+        }
+        // One tone for all its surfaces: a bright window behind one of two
+        // and a dark one behind the other is one answer, from the mean.
+        let mut desk = vec![255u8; 400 * 300 * 4];
+        desk[..400 * 100 * 4].fill(0);
+        let split = Backdrop::from_rgba(&desk, 400, 300, 0, 0);
+        assert_eq!(tone_behind(Tone::Dark, &[b], &split, (20, 20)), Tone::Light);
+        assert_eq!(
+            tone_behind(Tone::Dark, &[a, b], &split, (20, 20)),
+            Tone::Dark
+        );
+        // Off the grab there is nothing to go by.
+        assert_eq!(
+            tone_behind(Tone::Dark, &[a], &split, (9000, 9000)),
+            Tone::Dark
+        );
+    }
+
+    #[test]
+    fn a_tone_is_held_for_a_moment() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut t = Toned {
+            tone: Tone::Light,
+            since: None,
+        };
+        // The first look after a show turns at once.
+        assert_eq!(t.turn(Tone::Dark, t0), Tone::Dark);
+        // A flash of white behind it does not turn it back and forth.
+        assert_eq!(t.turn(Tone::Light, t0 + ms(100)), Tone::Dark);
+        assert_eq!(t.turn(Tone::Light, t0 + TONE_HOLD - ms(1)), Tone::Dark);
+        assert_eq!(t.turn(Tone::Light, t0 + TONE_HOLD), Tone::Light);
+    }
+
+    #[test]
+    fn hearing_the_tone_back_is_no_new_surface() {
+        let a = surface(0, 10, 10, 200, 60, 0);
+        let mut dark = a;
+        dark.spec.tone = Tone::Dark;
+        assert!(same_surfaces(&[a], &[dark]));
+        assert!(!same_surfaces(&[a], &[surface(0, 11, 10, 200, 60, 0)]));
+        assert!(!same_surfaces(&[a], &[a, dark]));
     }
 
     #[test]

@@ -2642,8 +2642,8 @@ impl super::Page for Bar {
         }
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
-        super::apply_theme(&self.ui, dark, text_scale);
+    fn theme(&self, _dark: bool, text_scale: f32) {
+        super::apply_theme(&self.ui, text_scale);
         self.request_resize();
     }
 

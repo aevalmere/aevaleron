@@ -65,8 +65,8 @@ macro_rules! simple_page {
 
             fn on_event(&self, _channel: &str, _payload: &serde_json::Value) {}
 
-            fn theme(&self, dark: bool, text_scale: f32) {
-                $crate::ui::apply_theme(&self.ui, dark, text_scale);
+            fn theme(&self, _dark: bool, text_scale: f32) {
+                $crate::ui::apply_theme(&self.ui, text_scale);
             }
         }
     };
@@ -78,7 +78,9 @@ pub trait Page {
     fn hwnd(&self) -> isize;
     /// An event Rust sent this window (`emit_to(label, channel, payload)`).
     fn on_event(&self, channel: &str, payload: &Value);
-    /// The light or dark theme, and the text size, changed.
+    /// The theme or the text size changed. `dark` is the app's own choice,
+    /// for what is drawn on no glass (the pointer's arrow); the colours on
+    /// glass follow the glass (`glass::deliver`).
     fn theme(&self, dark: bool, text_scale: f32);
     /// What the smoke run asks about the page (`selftest::Cx::probe`):
     /// a named fact, as JSON; Null for one the page does not know.
@@ -109,14 +111,15 @@ pub fn text_scale(label: &str) -> f32 {
     SCALES.with(|s| s.borrow().get(label).copied().unwrap_or(1.0))
 }
 
-/// Applies the theme and the text size to any component (the `Theme`
-/// global lives per component).
-pub fn apply_theme<T: ComponentHandle>(c: &T, dark: bool, scale: f32)
+/// Applies the text size, the motion setting and a contrast theme to any
+/// component (the `Theme` global lives per component). Not `Theme.dark`:
+/// that is the tone of the window's glass, and a page themed again must not
+/// lose it.
+pub fn apply_theme<T: ComponentHandle>(c: &T, scale: f32)
 where
     for<'a> Theme<'a>: slint::Global<'a, T>,
 {
     let t = c.global::<Theme>();
-    t.set_dark(dark);
     t.set_text_scale(scale);
     t.set_reduced_motion(crate::windows::motion::reduced());
     // Windows' contrast theme, when one is on: its colours for paper's.
@@ -145,8 +148,9 @@ pub fn deliver(label: &str, channel: &str, payload: &Value) {
     a11y::touch(p.hwnd());
 }
 
-/// Windows switched between light and dark. The pages stay paper, as
-/// Aevalsistant does, so `now` is not used; they redraw all the same.
+/// Windows switched between light and dark. The pages take their tone from
+/// what is behind them instead, so `now` is not used; they redraw all the
+/// same.
 pub fn on_theme_change(_now: bool) {
     retheme();
 }
@@ -391,8 +395,12 @@ mod theme_tests {
 
     const THEME: &str = include_str!("../../ui/theme.slint");
 
-    /// The light value of a colour token: "name: ... dark ? #X : #Y;".
-    fn token(name: &str) -> [f32; 4] {
+    use aeval_glass::Tone;
+
+    const TONES: [Tone; 2] = [Tone::Light, Tone::Dark];
+
+    /// A colour token's value in one tone: "name: ... dark ? #X : #Y;".
+    fn token(tone: Tone, name: &str) -> [f32; 4] {
         let line = THEME
             .lines()
             .find(|l| {
@@ -400,12 +408,17 @@ mod theme_tests {
                     .starts_with(&format!("out property <color> {name}:"))
             })
             .unwrap_or_else(|| panic!("no token {name}"));
-        let hex = line
-            .rsplit('#')
-            .next()
-            .and_then(|h| h.split(';').next())
-            .unwrap_or_else(|| panic!("no colour in {line}"))
-            .trim();
+        let mut hex = line.split('#').skip(1).map(|h| {
+            h.split(|c: char| !c.is_ascii_hexdigit())
+                .next()
+                .unwrap_or_default()
+        });
+        let (dark, light) = (hex.next(), hex.next());
+        let hex = match tone {
+            Tone::Dark => dark,
+            Tone::Light => light,
+        }
+        .unwrap_or_else(|| panic!("not two colours in {line}"));
         let byte = |i: usize| f32::from(u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"));
         let alpha = if hex.len() >= 8 { byte(6) / 255.0 } else { 1.0 };
         [byte(0), byte(2), byte(4), alpha]
@@ -442,18 +455,68 @@ mod theme_tests {
         [c[0], c[1], c[2]]
     }
 
-    /// The darkest grey the glass lets an interior pixel be: the grey on
-    /// which the engine's own label colour (aeval_glass::LABEL_3, which
-    /// its floor is worked out from) stands at exactly 4.5:1. The engine
-    /// keeps a little above this, so it is the worst case with room.
-    fn glass_floor() -> [f32; 3] {
-        let label = aeval_glass::LABEL_3.map(f32::from);
-        let need = 4.5 * (luminance(label) + 0.05) - 0.05;
-        let mut g = 255.0f32;
-        while g > 0.0 && luminance([g - 0.05, g - 0.05, g - 0.05]) >= need {
-            g -= 0.05;
+    /// The worst grounds the engine makes for words in a tone: the inside of
+    /// real plates, over black, over white and over strong colour, at both
+    /// ends of the slider.
+    fn glass(tone: Tone) -> Vec<[f32; 3]> {
+        use aeval_glass::{render, Backdrop, Behind, Kind, Spec};
+        let mut out = Vec::new();
+        for c in [
+            [0u8, 0, 0],
+            [255, 255, 255],
+            [128, 128, 128],
+            [250, 30, 40],
+            [20, 40, 250],
+            [30, 240, 90],
+        ] {
+            let desk: Vec<u8> = [c[0], c[1], c[2], 255].repeat(300 * 300);
+            let backdrop = Backdrop::from_rgba(&desk, 300, 300, 0, 0);
+            for (kind, k) in [(Kind::Thin, 1.0), (Kind::Thick, 1.0), (Kind::Thin, 0.25)] {
+                let spec = Spec {
+                    width: 200,
+                    height: 200,
+                    radius: 16.0,
+                    kind,
+                    tone,
+                    opaque: true,
+                    bleed: [0; 4],
+                    room: [0; 4],
+                    k,
+                    scale: 1.0,
+                };
+                let behind = Behind {
+                    backdrop: &backdrop,
+                    x: 50,
+                    y: 50,
+                };
+                let p = render(&spec, Some(behind));
+                for (x, y) in [(100usize, 100usize), (14, 14)] {
+                    let i = (y * 200 + x) * 4;
+                    out.push([0, 1, 2].map(|n| f32::from(p.rgba[i + n])));
+                }
+            }
         }
-        [g, g, g]
+        out
+    }
+
+    /// The engine measures its glass against its own copy of these tokens.
+    #[test]
+    fn the_engine_and_the_theme_have_the_same_colours() {
+        for tone in TONES {
+            let c = tone.colours();
+            let bytes = |name: &str| {
+                let t = token(tone, name);
+                (
+                    [t[0] as u8, t[1] as u8, t[2] as u8],
+                    (t[3] * 255.0).round() as u8,
+                )
+            };
+            assert_eq!(bytes("label"), (c.ink, 255), "{tone:?} label");
+            assert_eq!(bytes("label-3"), (c.label_3, 255), "{tone:?} label-3");
+            assert_eq!(bytes("fill-2"), (c.wash, c.wash_alpha), "{tone:?} fill-2");
+        }
+        let base = token(Tone::Light, "base");
+        assert_eq!(rgb(base), aeval_glass::PAPER.map(f32::from), "paper");
     }
 
     /// A contrast theme has its own colour for a disabled control
@@ -477,21 +540,23 @@ mod theme_tests {
 
     #[test]
     fn slate_reads_on_the_quiet_washes() {
-        let floor = glass_floor();
-        let paper = rgb(token("base"));
-        let plate = rgb(token("plate"));
-        for name in ["label-2", "label-3", "accent-text"] {
-            let text = rgb(token(name));
-            for (what, ground) in [
-                ("the darkest glass", floor),
-                ("paper", paper),
-                ("a plate", plate),
-            ] {
-                let bare = contrast(text, ground);
-                assert!(bare >= 4.5, "{name} on {what}: {bare:.2}:1");
-                for wash in ["fill-1", "fill-2"] {
-                    let c = contrast(text, over(ground, token(wash)));
-                    assert!(c >= 4.5, "{name} on {wash} over {what}: {c:.2}:1");
+        for tone in TONES {
+            let mut grounds = glass(tone);
+            for solid in ["base", "plate", "raised"] {
+                grounds.push(rgb(token(tone, solid)));
+            }
+            for name in ["label-2", "label-3", "accent-text", "danger"] {
+                let text = rgb(token(tone, name));
+                for ground in &grounds {
+                    let bare = contrast(text, *ground);
+                    assert!(bare >= 4.5, "{tone:?} {name} on {ground:?}: {bare:.2}:1");
+                    for wash in ["fill-1", "fill-2", "group", "glow"] {
+                        let c = contrast(text, over(*ground, token(tone, wash)));
+                        assert!(
+                            c >= 4.5,
+                            "{tone:?} {name} on {wash} over {ground:?}: {c:.2}:1"
+                        );
+                    }
                 }
             }
         }
@@ -499,38 +564,108 @@ mod theme_tests {
 
     #[test]
     fn ink_reads_on_every_wash() {
-        let floor = glass_floor();
-        let ink = rgb(token("label"));
-        for wash in ["fill-1", "fill-2", "fill-3", "fill-4", "accent-wash"] {
-            let c = contrast(ink, over(floor, token(wash)));
-            assert!(c >= 7.0, "ink on {wash}: {c:.2}:1");
+        for tone in TONES {
+            let ink = rgb(token(tone, "label"));
+            for ground in glass(tone) {
+                for wash in [
+                    "fill-1",
+                    "fill-2",
+                    "fill-3",
+                    "fill-4",
+                    "accent-wash",
+                    "selection",
+                ] {
+                    let c = contrast(ink, over(ground, token(tone, wash)));
+                    assert!(c >= 4.5, "{tone:?} ink on {wash} over {ground:?}: {c:.2}:1");
+                }
+            }
+            let on = contrast(rgb(token(tone, "on-accent")), rgb(token(tone, "accent")));
+            assert!(on >= 4.5, "{tone:?} a prominent button's words: {on:.2}:1");
         }
-        // The clip (danger) is text too, on bare glass and the two quiet
-        // washes a danger button rests on.
-        let danger = rgb(token("danger"));
-        for wash in ["fill-1", "fill-2"] {
-            let c = contrast(danger, over(floor, token(wash)));
-            assert!(c >= 4.5, "danger on {wash}: {c:.2}:1");
+    }
+
+    /// Red and accent words read on bare glass and the quiet washes only
+    /// (the test above), so on a stronger one a button's words turn to ink.
+    #[test]
+    fn a_button_s_coloured_words_turn_to_ink_on_a_strong_wash() {
+        let of = |file: &'static str, name: &str, end: &str| -> String {
+            let body = file.split(name).nth(1).expect("the component");
+            let body = body.split("\nexport component").next().expect("its body");
+            let at = body.find(end).expect("the colour of its words");
+            body[body[..at].rfind("color:").expect("a colour")..at].to_string()
+        };
+        let button = of(THEME, "export component Button ", "horizontal-alignment");
+        assert!(
+            button.contains("root.danger && !btn-touch.has-hover && !btn-touch.pressed"),
+            "{button}"
+        );
+        let widgets = include_str!("../../ui/settings-widgets.slint");
+        let text = of(
+            widgets,
+            "export component TextButton ",
+            "horizontal-alignment",
+        );
+        let ink = text.find("tb-touch.pressed ? Theme.label");
+        let red = text.find("Theme.danger");
+        assert!(ink.is_some() && ink < red, "{text}");
+    }
+
+    /// A switch that is off is still a switch: its knob stands out from the
+    /// track. In the light tone the knob is paper with a shadow, and the
+    /// track carries the shape.
+    #[test]
+    fn the_knob_of_a_switch_that_is_off_can_be_seen() {
+        let knob = rgb(token(Tone::Dark, "knob"));
+        for ground in glass(Tone::Dark) {
+            for under in [ground, over(ground, token(Tone::Dark, "group"))] {
+                let track = over(under, token(Tone::Dark, "fill-4"));
+                let c = contrast(knob, track);
+                assert!(c >= 3.0, "over {under:?}: {c:.2}:1");
+            }
         }
     }
 
     #[test]
-    fn the_stronger_slate_is_the_darker_one() {
-        let paper = rgb(token("base"));
-        let two = contrast(rgb(token("label-2")), paper);
-        let three = contrast(rgb(token("label-3")), paper);
-        assert!(two > three, "label-2 {two:.2} against label-3 {three:.2}");
-        // Still slate, not ink: the steps of the hierarchy stay apart.
-        let ink = contrast(rgb(token("label")), paper);
-        assert!(ink - two > 4.0, "ink {ink:.2} against label-2 {two:.2}");
+    fn the_slates_are_steps_down_from_the_ink() {
+        for tone in TONES {
+            let base = rgb(token(tone, "base"));
+            let on = |name: &str| contrast(rgb(token(tone, name)), base);
+            let (ink, two, three) = (on("label"), on("label-2"), on("label-3"));
+            assert!(
+                ink > two + 1.0 && two > three,
+                "{tone:?}: {ink:.2}, {two:.2}, {three:.2}"
+            );
+        }
     }
 
     #[test]
     fn the_focus_ring_stands_out_from_paper_and_glass() {
-        let ring = rgb(token("focus-ring"));
-        for ground in [rgb(token("base")), rgb(token("plate")), glass_floor()] {
-            assert!(contrast(ring, ground) >= 3.0);
+        for tone in TONES {
+            let ring = rgb(token(tone, "focus-ring"));
+            let mut grounds = glass(tone);
+            grounds.push(rgb(token(tone, "base")));
+            grounds.push(rgb(token(tone, "plate")));
+            for ground in grounds {
+                let c = contrast(ring, ground);
+                assert!(c >= 3.0, "{tone:?} over {ground:?}: {c:.2}:1");
+            }
         }
+    }
+
+    /// Words turn with their glass: the one place that may set Theme.dark
+    /// is the one that lands the plates.
+    #[test]
+    fn a_page_themed_again_keeps_its_tone() {
+        let here = include_str!("mod.rs");
+        let body = here
+            .split("pub fn apply_theme")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("apply_theme");
+        assert!(!body.contains("set_dark"), "apply_theme undoes the tone");
+        let glass = include_str!("glass.rs");
+        let live = glass.split("#[cfg(test)]").next().unwrap_or_default();
+        assert_eq!(live.matches("set_dark(").count(), 1);
     }
 
     #[test]

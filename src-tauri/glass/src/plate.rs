@@ -16,7 +16,7 @@
 use std::sync::OnceLock;
 
 use crate::shrink::Backdrop;
-use crate::{blur, wcag, CELL, LABEL_3, PAPER};
+use crate::{blur, wcag, CELL, PAPER};
 
 /// How much glass a surface is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -28,6 +28,67 @@ pub enum Kind {
     Thick,
 }
 
+/// Whether the glass is light with dark words on it, or dark with light
+/// ones. A window has one tone at a time, taken from how bright what is
+/// behind its surfaces is, and its page wears the same one (Theme.dark).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tone {
+    #[default]
+    Light,
+    Dark,
+}
+
+/// The page's colours the glass is measured against, one set a tone. They
+/// are the tokens of ui/theme.slint; ui::theme_tests holds the two together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colours {
+    /// Theme.label.
+    pub ink: [u8; 3],
+    /// Theme.label-3, the faintest words set on glass.
+    pub label_3: [u8; 3],
+    /// Theme.fill-2, the strongest wash those words are set on, and its
+    /// alpha.
+    pub wash: [u8; 3],
+    pub wash_alpha: u8,
+}
+
+impl Tone {
+    /// Behind glass darker than this the tone turns dark, behind glass
+    /// lighter than the other it turns light, in levels of 255. Between the
+    /// two it stays what it was, so a picture near the middle that changes
+    /// a little does not flip it.
+    pub const DARK_UNDER: f32 = 110.0;
+    pub const LIGHT_OVER: f32 = 145.0;
+
+    /// The tone for a mean brightness behind the glass, given the last one.
+    pub fn next(self, brightness: f32) -> Tone {
+        if brightness < Tone::DARK_UNDER {
+            Tone::Dark
+        } else if brightness > Tone::LIGHT_OVER {
+            Tone::Light
+        } else {
+            self
+        }
+    }
+
+    pub const fn colours(self) -> Colours {
+        match self {
+            Tone::Light => Colours {
+                ink: [35, 27, 30],
+                label_3: [60, 72, 84],
+                wash: [142, 74, 82],
+                wash_alpha: 0x12,
+            },
+            Tone::Dark => Colours {
+                ink: [251, 247, 240],
+                label_3: [210, 217, 226],
+                wash: [247, 243, 234],
+                wash_alpha: 0x14,
+            },
+        }
+    }
+}
+
 /// One surface, in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {
@@ -37,6 +98,8 @@ pub struct Spec {
     /// Corner radius; half the shorter side makes a capsule.
     pub radius: f32,
     pub kind: Kind,
+    /// Light or dark glass. The solid tier is paper and takes no notice.
+    pub tone: Tone,
     /// An opaque window's plate: every pixel has alpha 255, there is no
     /// mask and no shadow (DWM rounds and shadows the window itself).
     pub opaque: bool,
@@ -68,7 +131,7 @@ pub struct Plate {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
-    /// The paper scrim the interior got, 0..1.
+    /// How milky the glass is, 0 (clear) to 1 (paper).
     pub scrim: f32,
 }
 
@@ -86,12 +149,15 @@ fn bleed_of(spec: &Spec) -> [u32; 4] {
     }
 }
 
-/// How far in from the shape's edge text is safe, in device pixels: past
-/// this the scrim is whole and every pixel carries the ink and label-3 at
-/// 4.5:1 or better. Nearer the rim the glass is clear and bends. Never
-/// more than 12 logical pixels, the nearest a page sets text to an edge.
+/// How far in from the shape's edge text is safe, in device pixels: from
+/// here on every pixel carries the tone's ink and its faintest label at
+/// 4.5:1 or better. Nearer the rim the glass is clearer and may be lighter
+/// or darker than that. Never more than 12 logical pixels, the nearest a
+/// page sets text to an edge. The lens reaches further in than this, held
+/// to the same bounds.
 pub fn text_inset(spec: &Spec) -> f32 {
-    Look::of(spec).band.ceil() + 1.0
+    let look = Look::of(spec);
+    look.band.min(look.text).ceil() + 1.0
 }
 
 /// How far past the shape's own edge the picture behind still matters, in
@@ -100,7 +166,7 @@ pub fn text_inset(spec: &Spec) -> f32 {
 /// grab of the whole screen would. The shadow's margin needs no grab.
 pub fn reach(spec: &Spec) -> u32 {
     let look = Look::of(spec);
-    look.lens.ceil() as u32 + 2 + (blur::margin(look.sigma) as u32 + 2) * CELL as u32
+    look.pull().ceil() as u32 + 2 + (blur::margin(look.sigma) as u32 + 2) * CELL as u32
 }
 
 /// The buffers a render fills and reads between its start and its end: the
@@ -117,6 +183,8 @@ pub struct Workspace {
     edge: Vec<Rgb>,
     raw: [Vec<u16>; 3],
     soft: [Vec<u16>; 3],
+    /// The grey round each cell, blurred much wider (see Look::lift).
+    around: Vec<u16>,
     cols: Vec<usize>,
     blur: blur::Scratch,
     row: Vec<u64>,
@@ -159,9 +227,15 @@ pub fn render_with(
         out[..pw * ph * 4].fill(0);
         return 1.0;
     }
-    let look = Look::of(spec);
-    let geo = Geo::of(spec);
     let behind = behind.filter(|b| !b.backdrop.is_empty());
+    // With nothing behind it the plate is paper, which is light.
+    let tone = if behind.is_some() {
+        spec.tone
+    } else {
+        Tone::Light
+    };
+    let look = Look::of(&Spec { tone, ..*spec });
+    let geo = Geo::of(spec);
     let (cells, scrim) = Cells::build(ws, &look, &geo, behind);
     let mut row = std::mem::take(&mut ws.row);
     let mut keys = std::mem::take(&mut ws.keys);
@@ -252,73 +326,54 @@ struct Layer {
     inv_sigma: f32,
 }
 
-/// Every number of the recipe, for one kind, liquid amount and scale.
+/// Every number of the recipe, for one kind, tone, liquid amount and scale.
 /// Lengths are device pixels unless they say cells.
 #[derive(Clone, Debug)]
 struct Look {
     scale: f32,
-    /// The clear band's depth: where the picture bends and the scrim thins.
+    tone: Tone,
+    /// The lens's depth: how far in from the edge the picture bends.
     band: f32,
     /// How far outward the sample is pushed at the very rim.
     lens: f32,
+    /// How much further blue bends than red, as a share of the push: the
+    /// faint colour at the rim of thick glass.
+    prism: f32,
+    /// Past this depth the bounds that hold text are whole.
+    text: f32,
     /// Blur of the interior, in cells.
     sigma: f32,
     /// How much of the unblurred picture the rim shows (the rest is the
     /// soft one), so shapes survive there and can be seen to bend.
     clarity: f32,
     sat: f32,
-    /// The paper the interior gets over a white backdrop, and how much more
-    /// over a black one.
-    scrim_base: f32,
-    scrim_slope: f32,
-    /// How far from grey an interior colour may sit, in levels: the hint
-    /// of what is behind.
-    tint: f32,
-    /// The paper at the very rim.
-    rim_scrim: f32,
-    /// How far under the interior's floor the rim may fall on the side away
-    /// from the light, in levels.
-    rim_drop: f32,
-    /// The hint of what is behind, at the rim: far more, the glass is clear
-    /// there.
-    rim_tint: f32,
-    /// How much of the fine structure behind (what the blur took away:
-    /// letters, window edges) the rim puts back, and the most it may move
-    /// a pixel, in levels. This is what makes the bend visible: the rim's
-    /// average stays the interior's, so over a plain desktop, dark or
-    /// bright, there is no ring, and over a page the lines of text can be
-    /// seen curving into the edge.
-    detail: f32,
-    detail_max: f32,
-    /// How much of the room between the text floor and paper the picture
-    /// behind may use for its light and dark: a bright window behind the
-    /// glass is a lighter patch on it, a dark one a deeper patch. The room
-    /// is a few levels, so this is depth, never a shape.
-    depth: f32,
-    /// How much more of its colour a dark or mid-tone backdrop gives than
-    /// a bright one. A dark colour is a small number, and without this a
-    /// navy desktop came through as plain paper.
+    /// How much further than it is the picture is taken from the grey
+    /// round it: a page of code, blurred, is nearly one tone, and this is
+    /// what leaves its lines as soft bands.
     lift: f32,
-    /// The levels of colour that lift may add over a black backdrop, on
-    /// top of `tint`.
-    tint_dark: f32,
-    /// How much of what is behind shows at the very edge, unscrimmed. It
-    /// falls away over the whole band with the cube of the distance, so
-    /// the edge melts into a desktop darker than the glass in one smooth
-    /// slope: no step, and so no lip. Text never sits there (see
-    /// `text_inset`).
-    melt: f32,
-    /// How deep the melt reaches.
-    melt_w: f32,
-    /// A soft white over the band on the side the light comes from.
-    wash: f32,
-    rim_w: f32,
-    rim_key: f32,
-    rim_bounce: f32,
-    rim_base: f32,
-    sheen: f32,
-    highlight: f32,
+    /// How milky the glass is: the share of plain tint in it.
+    milk: f32,
+    /// How much colour comes through, against the picture's own.
+    chroma: f32,
+    /// The least and the most grey the interior spreads the picture over.
+    low: f32,
+    high: f32,
+    /// The bound text needs: in the light tone the least grey (see
+    /// floor_of), in the dark one the most linear light (see ceiling_of).
+    bound: f32,
+    /// How much of the bent picture the rim shows over the interior.
+    clear: f32,
+    /// A soft white over the whole band, and more of it on the side the
+    /// light comes from.
     glow: f32,
+    wash: f32,
+    /// The light on the rim: how far in it falls off, and its strength at
+    /// the top left and at the bottom right. Everywhere else has none.
+    spec_w: f32,
+    key: f32,
+    bounce: f32,
+    sheen: f32,
+    /// The shade on the side away from the light.
     deep: f32,
     shadow: [Layer; 3],
 }
@@ -326,7 +381,17 @@ struct Look {
 /// The inner shading and the outer shadow: warm, like the ink.
 const SHADE: [f32; 3] = [44.0, 32.0, 38.0];
 
+/// What the milk is, in the dark tone: a warm slate a little under the
+/// ceiling, so Frosted is a matte pane and not a black one. In the light
+/// tone it is paper.
+const SMOKE: Rgb = [70.0, 67.0, 66.0, 0.0];
+
 impl Look {
+    /// The furthest past the shape's edge the lens looks.
+    fn pull(&self) -> f32 {
+        self.lens * (1.0 + self.prism)
+    }
+
     fn of(spec: &Spec) -> Look {
         let k = if spec.k.is_finite() {
             spec.k.clamp(0.0, 1.0)
@@ -339,33 +404,40 @@ impl Look {
             1.0
         };
         let thin = spec.kind == Kind::Thin;
+        let dark = spec.tone == Tone::Dark;
         // The specular term: nothing up to a third, all of it at 1.
         let spc = (1.5 * k - 0.5).clamp(0.0, 1.0);
         let e = k.powf(1.5);
-        // Text keeps 12 px from an edge, so the clear band stops short of
-        // that: a line of text set exactly 12 px in is on the full scrim.
-        let band = ((4.0 + 36.0 * e).min(10.0) * s).round().max(2.0);
-        // The recipe pushed the sample out by up to base * 1.6 * e over a
-        // band of 4 + 36e. The band is shorter here, so the push keeps that
-        // proportion and no more: a stronger push squeezes more than a
-        // band of the desktop into the rim, and a block of colour behind
-        // comes out as a hard streak along the edge.
-        let base = if thin { 22.0 } else { 28.0 };
-        let lens = band * (base * 1.6 * e / (4.0 + 36.0 * e));
-        // Wide enough that a shape behind the glass (a button, a card of
-        // another app, the bars of a chart) is a wash of its colour, never
-        // a second control under ours: the interior carries more of that
-        // colour than it did, so it has to be softer too. The liquid is at
-        // the rim.
+        // The lens has room now, but never so much that the two sides of a
+        // small surface meet and leave no pane between them.
+        let most = 0.34 * spec.width.min(spec.height) as f32;
+        let band = ((4.0 + if thin { 16.0 } else { 14.0 } * e) * s)
+            .min(most)
+            .round()
+            .max(2.0);
+        // At Very liquid the windows, colours and shapes behind are plain to
+        // see and words are not; every stop below is much softer.
+        // The first steps down from it cost little, so that the stop the
+        // app starts at (0.75) is still plainly glass.
+        let rest = 1.0 - k;
         let sigma_px = if thin {
-            46.0 - 4.0 * k
+            11.0 + 32.0 * rest.powf(1.5)
         } else {
-            52.0 - 14.0 * k
-        } * s;
-        let sigma = sigma_px / CELL as f32;
-        // The recipe's three shadows, eased for paper on any desktop. No
-        // tight one: a 1 px dark edge under the shape is an outline, and
-        // surfaces here have none.
+            13.0 + 46.0 * rest.powf(1.7)
+        } * s
+            // Light glass has a page behind it more often than not, and a
+            // table's rows must not read as rows of ours.
+            * if dark { 1.0 } else { 1.35 };
+        let least = if thin { 0.04 } else { 0.08 };
+        // The rim is the part that is glass at a glance: it is nearly
+        // whole from Liquid on.
+        let open = spc.sqrt();
+        // On the orb and the chips the rim is most of the surface, and the
+        // light on it would be an embossed button.
+        let longest = spec.width.max(spec.height) as f32;
+        let size = (longest / (200.0 * s)).clamp(0.35, 1.0);
+        // Three shadows: contact, key, ambient. No tight one: a 1 px dark
+        // edge under the shape is an outline, and surfaces here have none.
         // (dy, blur, spread, alpha) in logical pixels.
         let layers: [(f32, f32, f32, f32); 3] = if thin {
             [
@@ -386,75 +458,57 @@ impl Look {
             alpha,
             inv_sigma: 1.0 / (blur * s * 0.5).max(0.01),
         };
+        let bound = bound_of(spec.tone);
+        // An opaque window's edge is DWM's: a shade of our own along it
+        // reads as a bevel.
+        let edge = if spec.opaque { 0.45 } else { 1.0 };
         Look {
             scale: s,
+            tone: spec.tone,
             band,
-            lens,
-            sigma,
-            clarity: if thin {
-                (0.35 + 0.55 * spc).min(0.4)
+            lens: band * 1.25 * e,
+            prism: 0.16 * spc,
+            text: 11.0 * s,
+            sigma: sigma_px / CELL as f32,
+            clarity: 0.3 + 0.65 * open,
+            sat: 1.0
+                + match (dark, thin) {
+                    (true, true) => 0.5,
+                    (true, false) => 0.4,
+                    (false, _) => 0.15,
+                } * k,
+            lift: if dark && !thin { 2.0 } else { 0.0 },
+            milk: least + (1.0 - least) * (1.45 * rest.powf(2.4)).min(0.95),
+            chroma: if dark { 0.9 } else { 0.42 },
+            low: if dark { 12.0 } else { bound.grey },
+            high: if dark { bound.grey } else { 249.0 },
+            bound: bound.hold,
+            clear: 0.4 + 0.58 * open,
+            glow: if dark { 0.0 } else { 0.04 },
+            wash: if dark {
+                0.02 + 0.02 * spc
             } else {
-                (0.2 + 0.4 * spc).min(0.25)
-            },
-            sat: 1.0 + if thin { 0.4 } else { 0.35 } * k,
-            // Less paper over a bright desktop, where the picture behind is
-            // already light enough for text, and no less than before over
-            // a black one (base + slope has not gone down).
-            scrim_base: if thin {
-                0.34 + 0.33 * (1.0 - k)
+                0.05 + 0.08 * spc
+            } * size,
+            spec_w: (6.0 + 3.0 * spc) * s,
+            key: if dark {
+                0.13 + 0.21 * spc
             } else {
-                0.56 + 0.26 * (1.0 - k)
-            },
-            scrim_slope: if thin { 0.38 } else { 0.26 },
-            tint: if thin { 6.0 + 10.0 * k } else { 4.0 + 6.0 * k },
-            rim_scrim: if thin {
-                0.55 - 0.15 * spc
+                0.4 + 0.45 * spc
+            } * edge
+                * size,
+            bounce: if dark {
+                0.03 + 0.12 * spc
             } else {
-                0.65 - 0.1 * spc
-            },
-            // An opaque window's edge is DWM's: any shade of our own along
-            // it reads as a bevel.
-            rim_drop: if spec.opaque {
-                0.0
-            } else if thin {
-                8.0 + 10.0 * spc
+                0.1 + 0.2 * spc
+            } * edge
+                * size,
+            sheen: if dark {
+                0.015 + 0.03 * spc
             } else {
-                4.0 + 6.0 * spc
+                0.25 + 0.2 * spc
             },
-            rim_tint: if thin {
-                24.0 + 12.0 * spc
-            } else {
-                14.0 + 8.0 * spc
-            },
-            // Reading surfaces get no fine structure at all; thin glass a
-            // hint, and almost none of it brighter (see `surface`).
-            detail: if thin { 0.2 + 0.3 * spc } else { 0.0 },
-            detail_max: if thin { 8.0 + 8.0 * spc } else { 0.0 },
-            depth: 0.6 + 0.4 * k,
-            lift: if thin { 2.2 } else { 1.8 },
-            tint_dark: if thin { 8.0 + 6.0 * k } else { 6.0 + 5.0 * k },
-            // An opaque window melts too: over a dark desktop its edge was
-            // the one place it could show what it sits on, and without
-            // that it was a sheet of paper. Its edge is the window's own,
-            // so it melts less than a floating sheet's: enough to show the
-            // desktop at every stop, short of a frame round the window.
-            melt: if thin {
-                0.26 + 0.14 * spc
-            } else if spec.opaque {
-                0.17 + 0.06 * spc
-            } else {
-                0.22 + 0.12 * spc
-            },
-            melt_w: band,
-            wash: 0.06 + 0.14 * spc,
-            rim_w: 1.0 + spc * 0.6,
-            rim_key: (0.46 + 0.38 * spc) * (0.3 + k).clamp(0.45, 1.0),
-            rim_bounce: (0.12 + 0.2 * spc) * (0.3 + k).clamp(0.45, 1.0),
-            rim_base: 0.05,
-            sheen: 0.25 + 0.35 * spc,
-            highlight: 0.04 + 0.12 * k,
-            glow: 0.07 * k,
-            deep: if spec.opaque { 0.0 } else { 0.08 * spc },
+            deep: if dark { 0.25 } else { 0.12 } * spc * edge,
             shadow: layers.map(px),
         }
     }
@@ -466,112 +520,190 @@ fn luma(c: Rgb) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
-/// The least grey (see `luma`) an interior pixel may have so that label-3
-/// on it still reads at 4.5:1, whatever its hue.
+/// The bound the interior keeps so that text reads.
+#[derive(Clone, Copy)]
+struct Bound {
+    /// As a grey, in levels: the light tone's floor, the dark one's
+    /// ceiling.
+    grey: f32,
+    /// What hold() compares with: that grey in the light tone, its linear
+    /// light in the dark one.
+    hold: f32,
+}
+
+/// Worked out from the page's own colours: the faintest label on the wash
+/// it may be set on still stands at 4.5:1 against the glass under both.
+fn bound_of(tone: Tone) -> Bound {
+    static BOUNDS: OnceLock<[Bound; 2]> = OnceLock::new();
+    let all = BOUNDS.get_or_init(|| [floor_of(Tone::Light), ceiling_of(Tone::Dark)]);
+    match tone {
+        Tone::Light => all[0],
+        Tone::Dark => all[1],
+    }
+}
+
+/// The grey whose linear light is this.
+fn grey_of(light: f32) -> f32 {
+    let (mut lo, mut hi) = (0.0f32, 255.0f32);
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if wcag::linear(mid) < light {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// The grey the ground may be so that, under the wash, it is this grey.
+fn under_wash(grey: f32, c: Colours) -> f32 {
+    let a = f32::from(c.wash_alpha) / 255.0;
+    let [r, g, b] = wcag::rgb(c.wash);
+    (grey - a * luma([r, g, b, 0.0])) / (1.0 - a)
+}
+
+/// The least grey (see luma) a light interior pixel may have, whatever its
+/// hue.
 ///
 /// Contrast is about linear light, and the sRGB curve bends upward, so a
 /// straight line touching it lies under it everywhere. Measured along that
 /// line a colour is never brighter than it really is, and the measure is a
 /// plain weighted sum of the channels: when every cell of the small picture
 /// passes, so does every pixel stretched between them.
-fn floor_luma() -> f32 {
-    static FLOOR: OnceLock<f32> = OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        let label = wcag::luminance(wcag::rgb(LABEL_3));
-        // A little over 4.5, and room for the rounding on the way to bytes
-        // (a sixteenth here and there, then up to a level in the dither).
-        let need = 4.53 * (label + 0.05) - 0.05;
-        const TOUCH: f32 = 243.0;
-        let slope = wcag::linear(TOUCH + 0.5) - wcag::linear(TOUCH - 0.5);
-        TOUCH + (need - wcag::linear(TOUCH)) / slope + 1.25
-    })
+fn floor_of(tone: Tone) -> Bound {
+    let c = tone.colours();
+    // A little over 4.5, and room for the rounding on the way to bytes (a
+    // sixteenth here and there, then up to a level in the dither).
+    let need = 4.53 * (wcag::luminance(wcag::rgb(c.label_3)) + 0.05) - 0.05;
+    let grey = under_wash(grey_of(need), c) + 1.25;
+    Bound { grey, hold: grey }
 }
+
+/// The most a dark interior pixel may be. Its true linear light is what is
+/// held, and the same bend in the curve makes that safe for the pixels
+/// stretched between two cells: they are never brighter than the brighter
+/// one. Under the wash a grey is the worst hue there is for a given light,
+/// so the ceiling worked out for a grey holds for all of them.
+fn ceiling_of(tone: Tone) -> Bound {
+    let c = tone.colours();
+    let need = (wcag::luminance(wcag::rgb(c.label_3)) + 0.05) / 4.53 - 0.05;
+    let grey = under_wash(grey_of(need), c) - 1.25;
+    Bound {
+        grey,
+        hold: wcag::linear(grey),
+    }
+}
+
+/// Linear light by level, each entry that of its upper end.
+fn light_table() -> &'static [f32; 257] {
+    static TABLE: OnceLock<[f32; 257]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| wcag::linear(i as f32)))
+}
+
+/// Keeps a colour inside what text needs. slack 0 is the whole bound, 1 is
+/// none (the very rim, where no text sits).
+#[inline(always)]
+fn hold(c: Rgb, look: &Look, table: &[f32; 257], slack: f32) -> Rgb {
+    match look.tone {
+        Tone::Light => {
+            let floor = look.bound * (1.0 - slack);
+            let y = luma(c);
+            if y >= floor {
+                return c;
+            }
+            // Towards white, so no channel is cut and the grey is exact.
+            mix(c, WHITE4, (floor - y) / (255.0 - y))
+        }
+        Tone::Dark => {
+            let most = look.bound + (1.0 - look.bound) * slack;
+            let up = |v: f32| table[(v.clamp(0.0, 255.0) as usize) + 1];
+            let light = 0.2126 * up(c[0]) + 0.7152 * up(c[1]) + 0.0722 * up(c[2]);
+            if light <= most {
+                return c;
+            }
+            // Light goes with more than the square of a level up here, so
+            // the square root of the excess is enough.
+            let g = (most / light).sqrt();
+            [c[0] * g, c[1] * g, c[2] * g, c[3]]
+        }
+    }
+}
+
+/// The grey at which the dark tone's curve has given away about half of its
+/// room: an editor's page, a little lit by its text.
+const KNEE: f32 = 60.0;
+
+/// How much wider than the picture's blur the grey round a cell is taken.
+const WIDE: f32 = 2.5;
 
 /// Paper's own colour: what it differs from its grey by.
 const PAPER_HUE: Rgb = [7.4826, -1.5174, -6.5174, 0.0];
-const PAPER_LUMA: f32 = 247.5174;
 
-/// How the picture behind comes through one part of the glass.
-#[derive(Clone, Copy)]
-struct Through {
-    /// The paper over it: how much of its colour is kept.
-    scrim: f32,
-    /// The least grey the result may have (see `floor_luma`).
-    floor: f32,
-    /// How far from grey the result may sit over a bright backdrop, in
-    /// levels, and how much further over a black one.
-    tint: f32,
-    tint_dark: f32,
-    /// See `Look::depth` and `Look::lift`.
-    depth: f32,
-    lift: f32,
-}
-
-/// What glass makes of a colour behind it. Its grey lands between the text
-/// floor and paper by how bright the colour is, so what is behind shows as
-/// light and shade whatever the desktop, and its hue is kept as far as
-/// `tint` levels and white allow, warmed by the paper's own. Holding the
-/// grey up instead of adding yet more paper is what lets the glass carry
-/// the colour of what is behind it and still hold text.
+/// What the pane makes of a colour behind it: its grey spread over the
+/// room the tone has, its hue kept, then the milk. A bright window behind
+/// is a lighter patch, a dark one a darker patch, and both keep their
+/// colour.
 #[inline(always)]
-fn glassy(c: Rgb, th: Through) -> Rgb {
+fn pane(c: Rgb, look: &Look) -> Rgb {
     let y = luma(c);
     let u = (y * (1.0 / 255.0)).clamp(0.0, 1.0);
-    // Never lighter than paper: over a white page the glass is still a
-    // sheet of paper on it, not a hole in it.
-    let top = PAPER_LUMA.max(th.floor);
-    let dark = 1.0 - u * u * (3.0 - 2.0 * u);
-    let t = top - (top - th.floor) * th.depth * dark;
-    let shade = 1.0 - u;
-    // (However much paper the scrim asks for, a little of the colour is
-    // kept: the frosted stops over a black desktop asked for all paper.)
-    let keep = (1.0 - th.scrim).max(0.15) * (1.0 + th.lift * shade * shade);
-    let mut d = [(c[0] - y) * keep, (c[1] - y) * keep, (c[2] - y) * keep];
-    let most = d[0].abs().max(d[1].abs()).max(d[2].abs());
-    let cap = th.tint + th.tint_dark * shade;
-    if most > cap {
-        let g = cap / most;
-        d = [d[0] * g, d[1] * g, d[2] * g];
-    }
-    d = [
-        d[0] + PAPER_HUE[0],
-        d[1] + PAPER_HUE[1],
-        d[2] + PAPER_HUE[2],
+    let room = look.high - look.low;
+    let (t, keep, hue, milk) = match look.tone {
+        // The dark end of a dark desktop is where its shapes are, so that
+        // end gets most of the room; in the light tone the bright end.
+        // Dark: a curve that is steep where an editor's page and its text
+        // are, and flat where a white window is.
+        Tone::Dark => {
+            let t = look.low + room * (y / (y + KNEE)) * ((255.0 + KNEE) / 255.0);
+            let keep = look.chroma * (t / y.max(16.0)).clamp(0.55, 1.4);
+            (t, keep, 0.25, SMOKE)
+        }
+        Tone::Light => {
+            let t = look.low + room * u * u.sqrt();
+            // A faint tint comes through as it is, a strong colour is held
+            // back: a wash behind the words, not a patch of it.
+            let far = (c[0] - y).abs().max((c[1] - y).abs()).max((c[2] - y).abs());
+            (t, look.chroma / (1.0 + far * (1.0 / 60.0)), 0.6, PAPER4)
+        }
+    };
+    let mut d = [
+        (c[0] - y) * keep + PAPER_HUE[0] * hue,
+        (c[1] - y) * keep + PAPER_HUE[1] * hue,
+        (c[2] - y) * keep + PAPER_HUE[2] * hue,
     ];
-    let hi = d[0].max(d[1]).max(d[2]);
+    // Drawn towards its grey until every channel fits: the grey, which
+    // text is measured by, stays what it is.
+    let (hi, lo) = (d[0].max(d[1]).max(d[2]), d[0].min(d[1]).min(d[2]));
+    let mut g = 1.0f32;
     if hi > 255.0 - t {
-        let g = (255.0 - t) / hi;
-        d = [d[0] * g, d[1] * g, d[2] * g];
+        g = (255.0 - t) / hi;
     }
-    [t + d[0], t + d[1], t + d[2], 0.0]
+    if -lo * g > t {
+        g = t / -lo;
+    }
+    d = [d[0] * g, d[1] * g, d[2] * g];
+    mix([t + d[0], t + d[1], t + d[2], 0.0], milk, look.milk)
 }
 
-/// What the edge lets through unscrimmed: the picture behind without its
-/// fine structure (`fine`, what the rim's sharper picture added to its
-/// grey), its colour held to `cap` levels from grey, and never lighter
-/// than the glass it shows through (`over`). A letter behind is then no
-/// speck, a block of colour no streak, and a white page no hole in the
-/// edge of a paper card.
+/// What the rim shows: the picture almost as it is, a little dimmed (dark)
+/// or lifted (light) as any glass would, with some of the milk.
 #[inline(always)]
-fn melted(edge: Rgb, fine: f32, cap: f32, over: f32) -> Rgb {
-    let y = luma(edge);
-    let mut d = [edge[0] - y, edge[1] - y, edge[2] - y];
-    let most = d[0].abs().max(d[1].abs()).max(d[2].abs());
-    if most > cap {
-        let g = cap / most;
-        d = [d[0] * g, d[1] * g, d[2] * g];
-    }
-    let t = (y - fine).clamp(0.0, 255.0).min(over);
-    [
-        (t + d[0]).clamp(0.0, 255.0),
-        (t + d[1]).clamp(0.0, 255.0),
-        (t + d[2]).clamp(0.0, 255.0),
+fn rim(c: Rgb, look: &Look) -> Rgb {
+    let (gain, lift, milk) = match look.tone {
+        // Dimmer the brighter it is: a white page under half a dark bar is
+        // a glow at its edge, not a white hem round it.
+        Tone::Dark => (0.95 / (1.0 + luma(c) * (1.1 / 255.0)), 10.0, SMOKE),
+        Tone::Light => (0.56, 110.0, PAPER4),
+    };
+    let c = [
+        c[0] * gain + lift,
+        c[1] * gain + lift,
+        c[2] * gain + lift,
         0.0,
-    ]
+    ];
+    mix(c, milk, look.milk * 0.5)
 }
-
-/// The most colour the melted edge may carry, in levels from grey.
-const MELT_TINT: f32 = 18.0;
 
 // -------------------------------------------------------------- geometry
 
@@ -694,11 +826,11 @@ struct Cells {
     /// the top-left corner of cell (0, 0).
     ox: i32,
     oy: i32,
-    /// The interior, finished: scrim, floor and sheen applied.
+    /// The interior, finished: tone, milk, sheen and bound applied.
     inner: Vec<Rgb>,
     /// The same as 12-bit lanes, for the fast rows.
     packed: Vec<u64>,
-    /// What the rim shows, before its own thinner scrim.
+    /// What the rim shows (see rim), before its light and its bound.
     edge: Vec<Rgb>,
 }
 
@@ -710,7 +842,7 @@ impl Cells {
         behind: Option<Behind<'_>>,
     ) -> (Cells, f32) {
         let cell = CELL as i32;
-        let reach = look.lens.ceil() as i32 + 2;
+        let reach = look.pull().ceil() as i32 + 2;
         let margin = match behind {
             Some(_) => blur::margin(look.sigma) as i32,
             None => 0,
@@ -747,25 +879,10 @@ impl Cells {
         let scrim = match behind {
             Some(b) => cells.live(ws, look, geo, b.backdrop, c0x, c0y),
             None => {
-                cells.solid(geo);
+                cells.solid(look, geo);
                 1.0
             }
         };
-        // The sheen is smooth, so it is laid on the cells and stretched.
-        // It only reaches the top-left: each row stops where it has faded.
-        if look.sheen > 0.0 {
-            for cy in 0..h {
-                let (x0, ys) = cells.centre(geo, 0, cy);
-                let row = &mut cells.inner[cy * w..(cy + 1) * w];
-                for (cx, p) in row.iter_mut().enumerate() {
-                    let a = sheen_at(look, geo, x0 + (cx * CELL) as f32, ys);
-                    if a <= 0.0 {
-                        break;
-                    }
-                    *p = mix(*p, WHITE4, a);
-                }
-            }
-        }
         cells.packed.clear();
         cells.packed.extend(cells.inner.iter().map(|&c| pack(c)));
         (cells, scrim)
@@ -781,18 +898,23 @@ impl Cells {
     }
 
     /// The solid tier: plain paper, a shade lighter at the top.
-    fn solid(&mut self, geo: &Geo) {
+    fn solid(&mut self, look: &Look, geo: &Geo) {
         const TOP: Rgb = [255.0, 249.0, 246.0, 0.0];
         for cy in 0..self.h {
-            let (_, ys) = self.centre(geo, 0, cy);
+            let (x0, ys) = self.centre(geo, 0, cy);
             let t = (ys / geo.h.max(1.0)).clamp(0.0, 1.0);
-            self.inner[cy * self.w..(cy + 1) * self.w].fill(mix(TOP, PAPER4, t));
+            let c = mix(TOP, PAPER4, t);
+            let row = &mut self.inner[cy * self.w..(cy + 1) * self.w];
+            for (cx, p) in row.iter_mut().enumerate() {
+                let a = sheen_at(look, geo, x0 + (cx * CELL) as f32, ys);
+                *p = mix(c, WHITE4, a);
+            }
         }
         self.edge.clear();
         self.edge.extend_from_slice(&self.inner);
     }
 
-    /// The live tier: saturate, blur, measure, scrim. Returns the scrim.
+    /// The live tier: saturate, blur, tone. Returns how milky it is.
     fn live(
         &mut self,
         ws: &mut Workspace,
@@ -812,6 +934,7 @@ impl Cells {
         let Workspace {
             raw,
             soft,
+            around,
             cols,
             blur: tmp,
             ..
@@ -844,7 +967,7 @@ impl Cells {
         // Only the rows of cells the shape and its lens can reach are read
         // below; the rows the blur's margin added above and under them
         // feed the blur and are not stretched back.
-        let reach = look.lens + CELL as f32;
+        let reach = look.pull() + CELL as f32;
         let read = {
             let ys = |cy: usize| self.centre(geo, 0, cy).1;
             let first = (0..h).find(|&cy| ys(cy) >= -reach).unwrap_or(h);
@@ -858,7 +981,16 @@ impl Cells {
             p.extend_from_slice(from);
             blur::soften_rows(p, w, h, look.sigma, read.clone(), tmp);
         }
-        let (raw, soft) = (&*raw, &*soft);
+        around.clear();
+        if look.lift > 0.0 {
+            // In the same weights as luma().
+            around.extend((0..n).map(|i| {
+                let [r, g, b] = [0, 1, 2].map(|c| u32::from(soft[c][i]));
+                ((54 * r + 183 * g + 19 * b) >> 8) as u16
+            }));
+            blur::soften_rows(around, w, h, look.sigma * WIDE, read.clone(), tmp);
+        }
+        let (raw, soft, around) = (&*raw, &*soft, &*around);
         const SIXTEENTH: f32 = 1.0 / 16.0;
         let at = |planes: &[Vec<u16>; 3], i: usize| -> Rgb {
             [
@@ -877,13 +1009,13 @@ impl Cells {
             let mut out = [0.0f32; 4];
             for (o, p) in out.iter_mut().zip(raw) {
                 let v = |i: usize| u32::from(p[i]);
-                let sum = 4 * v(i)
-                    + 2 * (v(l) + v(r) + v(i - up) + v(i + dn))
+                let sum = 36 * v(i)
+                    + 6 * (v(l) + v(r) + v(i - up) + v(i + dn))
                     + v(l - up)
                     + v(r - up)
                     + v(l + dn)
                     + v(r + dn);
-                *o = sum as f32 * (1.0 / 256.0);
+                *o = sum as f32 * (1.0 / 1024.0);
             }
             out
         };
@@ -894,43 +1026,11 @@ impl Cells {
         let pad = CELL as f32 * 1.5;
         let deep = look.band + pad;
 
-        // The scrim is measured: the darker what is behind, the more paper.
-        // The picture is blurred, so every other cell tells as much.
-        let (mut sum, mut count) = (0.0f64, 0u32);
-        for cy in (0..h).step_by(2) {
-            let (x0, ys) = self.centre(geo, 0, cy);
-            if ys < 0.0 || ys > geo.h {
-                continue;
-            }
-            for cx in (0..w).step_by(2) {
-                let xs = x0 + (cx * CELL) as f32;
-                if xs >= 0.0 && xs <= geo.w {
-                    sum += f64::from(luma(at(soft, cy * w + cx)));
-                    count += 1;
-                }
-            }
-        }
-        let bright = if count > 0 {
-            (sum / f64::from(count) / 255.0) as f32
-        } else {
-            1.0
-        };
-        let scrim = (look.scrim_base + look.scrim_slope * (1.0 - bright)).clamp(0.0, 1.0);
-
-        // Paper, then light: each cell is brought up to the floor that
-        // holds text, keeping a hint of its colour.
-        let th = Through {
-            scrim,
-            floor: floor_luma(),
-            tint: look.tint,
-            tint_dark: look.tint_dark,
-            depth: look.depth,
-            lift: look.lift,
-        };
         let q = look.clarity;
+        let table = light_table();
         // The rim shows the desktop's own colour, not the lifted one: the
-        // lift is for the interior, where paper covers most of it. At the
-        // rim it turned a blue window into a royal-blue line.
+        // lift is for the interior. At the rim it turned a blue window into
+        // a royal-blue line.
         let unlift = 1.0 / look.sat;
         let mut edge = std::mem::take(&mut self.edge);
         edge.clear();
@@ -953,23 +1053,32 @@ impl Cells {
                     let sharp = clear(i, cx, cy);
                     let e = mix(s, sharp, q);
                     let y = luma(e);
-                    // The spare lane carries what the blur took away, as
-                    // grey: the rim puts it back (see Look::detail).
-                    let e = [
+                    let own = [
                         y + (e[0] - y) * unlift,
                         y + (e[1] - y) * unlift,
                         y + (e[2] - y) * unlift,
-                        luma(sharp) - luma(s),
+                        0.0,
                     ];
-                    edge[i] = e;
+                    edge[i] = rim(own, look);
                 }
                 if row_in && xs >= -pad && xs <= geo.w + pad {
-                    self.inner[i] = glassy(s, th);
+                    let mut s = s;
+                    if look.lift > 0.0 {
+                        let y = luma(s);
+                        // Small differences only: past a few levels it
+                        // levels off, or a white window would have a black
+                        // hem. Never under black either.
+                        let d = y - f32::from(around[i]) * SIXTEENTH;
+                        let up = (look.lift * d / (1.0 + d.abs() * 0.1)).max(-y);
+                        s = [s[0] + up, s[1] + up, s[2] + up, 0.0];
+                    }
+                    let c = mix(pane(s, look), WHITE4, sheen_at(look, geo, xs, ys));
+                    self.inner[i] = hold(c, look, table, 0.0);
                 }
             }
         }
         self.edge = edge;
-        scrim
+        look.milk
     }
 
     /// A picture's colour at a point given in plate pixels.
@@ -1063,8 +1172,7 @@ fn covered(table: &[f32; COVER_N + 1], z: f32) -> f32 {
 
 struct Painter {
     opaque: bool,
-    /// The interior's floor (see `floor_luma`).
-    floor: f32,
+    light: &'static [f32; 257],
     look: Look,
     geo: Geo,
     cells: Cells,
@@ -1081,25 +1189,22 @@ struct Painter {
 /// Reciprocals the per-pixel paths would otherwise divide by.
 struct Inv {
     band: f32,
-    highlight: f32,
-    melt: f32,
-    key_x: f32,
-    key_y: f32,
-    bounce_x: f32,
-    bounce_y: f32,
+    text: f32,
+    spec: f32,
+    key: f32,
+    bounce: f32,
 }
 
 impl Inv {
     fn of(look: &Look, g: &Geo) -> Inv {
-        let s = look.scale;
         Inv {
             band: 1.0 / look.band,
-            highlight: 1.0 / (2.5 * s),
-            melt: 1.0 / look.melt_w,
-            key_x: 1.0 / (0.9 * g.w),
-            key_y: 1.0 / (1.35 * g.h),
-            bounce_x: 1.0 / (0.7 * g.w),
-            bounce_y: 1.0 / (1.2 * g.h),
+            text: 1.0 / look.text,
+            spec: 1.0 / look.spec_w,
+            // How far from its corner each light reaches: a corner's worth
+            // of a window, however large the window is.
+            key: 1.0 / (260.0 * look.scale).min(1.1 * g.w.max(g.h)),
+            bounce: 1.0 / (160.0 * look.scale).min(0.7 * g.w.max(g.h)),
         }
     }
 }
@@ -1121,7 +1226,7 @@ impl Painter {
         );
         Painter {
             opaque: spec.opaque,
-            floor: floor_luma(),
+            light: light_table(),
             inv: Inv::of(&look, &geo),
             fade_x: fade(fx, geo.pw, geo.bl, geo.w, geo.room[0], geo.room[2]),
             fade_y: fade(fy, geo.ph, geo.bt, geo.h, geo.room[1], geo.room[3]),
@@ -1341,13 +1446,15 @@ impl Painter {
         let ny = if yc < g.h * 0.5 { -1.0 } else { 1.0 };
         let t = 1.0 - depth * self.inv.band;
         let fy = j as f32 + 0.5;
-        let off = self.look.lens * t * t;
+        let off = self.look.lens * smooth(t);
         let (x0, _) = self.cells.centre(g, lo, 0);
         for (n, o) in out.iter_mut().enumerate() {
             let cx = lo + n;
             let xs = x0 + (n * CELL) as f32;
             let inner = self.cells.column(&self.cells.inner, cx, fy);
-            let edge = self.cells.column(&self.cells.edge, cx, fy + ny * off);
+            let edge = self.split(off, |o| {
+                self.cells.column(&self.cells.edge, cx, fy + ny * o)
+            });
             *o = pack(self.surface(inner, edge, depth, t, 0.0, ny, xs, yc));
         }
     }
@@ -1448,16 +1555,32 @@ impl Painter {
         }
         let t = 1.0 - depth * self.inv.band;
         // The lens: nothing at the band's inner edge, the full push at the
-        // rim, quadratic between, along the outward normal.
-        let off = self.look.lens * t * t;
-        let edge = self
-            .cells
-            .sample(&self.cells.edge, fx + nx * off, fy + ny * off);
+        // rim, along the outward normal. The push levels off over the last
+        // pixels, so what they show is moved but not squeezed: a bar behind
+        // the edge is still a bar in the rim.
+        let off = self.look.lens * smooth(t);
+        let edge = self.split(off, |o| {
+            self.cells
+                .sample(&self.cells.edge, fx + nx * o, fy + ny * o)
+        });
         self.surface(inner, edge, depth, t, nx, ny, x, y)
     }
 
-    /// The band's colour from its two samples: the clear rim feathered
-    /// into the interior, then the light on it.
+    /// The bent picture at a push, blue bent a little further than red as
+    /// glass does it. at samples the picture at a push.
+    #[inline(always)]
+    fn split(&self, off: f32, at: impl Fn(f32) -> Rgb) -> Rgb {
+        let apart = off * self.look.prism;
+        // Under a third of a pixel apart nobody can tell.
+        if apart < 0.33 {
+            return at(off);
+        }
+        let (near, far) = (at(off - apart), at(off + apart));
+        [near[0], 0.5 * (near[1] + far[1]), far[2], 0.0]
+    }
+
+    /// The band's colour from its two samples: the clear, bent rim
+    /// feathered into the pane, then the light on it.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn surface(
@@ -1473,75 +1596,39 @@ impl Painter {
     ) -> Rgb {
         let (lk, inv) = (&self.look, &self.inv);
         let w = smooth(t);
-        let sheen = sheen_at(lk, &self.geo, xs, ys);
         // How squarely the edge faces the light (top, a little left): 1
         // towards it, -1 away.
         let facing = -(nx * 0.38 + ny * 0.92);
-        let lit = facing.max(0.0);
-        // The clear rim. It may be darker than the interior only on the
-        // side away from the light, and never by much: all the way round it
-        // would be an outline, and over a dark desktop a grey one.
-        let floor = self.floor - lk.rim_drop * (0.5 - 0.5 * facing);
-        let clear = glassy(
-            edge,
-            Through {
-                scrim: lk.rim_scrim,
-                floor,
-                tint: lk.rim_tint,
-                tint_dark: 0.0,
-                depth: lk.depth,
-                lift: lk.lift,
-            },
-        );
-        // The structure behind, bent by the lens. It may darken a little
-        // and brighten hardly at all: white text on a black terminal would
-        // otherwise put a bright speck on the rim for every letter.
-        let fine = (edge[3] * lk.detail).clamp(-lk.detail_max, lk.detail_max * 0.25);
-        let clear = [clear[0] + fine, clear[1] + fine, clear[2] + fine, 0.0];
-        let clear = mix(clear, WHITE4, sheen);
-        let c = mix(inner, clear, w);
-        // The edge lets the desktop through, most at the very rim and
-        // falling away over the whole band, so the glass melts into what
-        // is behind it with no lip.
-        let m = (1.0 - depth * inv.melt).max(0.0);
-        let melt = lk.melt * m * m * m;
-        let c = mix(
-            c,
-            melted(edge, edge[3] * lk.clarity, MELT_TINT, luma(c)),
-            melt,
-        );
-        // The recipe's stack: inner glow and the wash of light, the shade
-        // on the far side, then the two crisp lights, which are white over
-        // white and so one amount.
-        let soft = 1.0 - (1.0 - lk.glow * w) * (1.0 - lk.wash * lit * w);
-        let highlight = lk.highlight * lit * (1.0 - depth * inv.highlight).max(0.0);
-        let deep = lk.deep * ny.max(0.0) * w;
-        let ring = (depth + 0.5).min(1.0) * (lk.rim_w - depth + 0.5).clamp(0.0, 1.0);
-        let rim = if ring > 0.0 {
-            ring * self.light(xs, ys)
+        let c = mix(inner, edge, w * lk.clear);
+        let c = mix(c, WHITE4, w * (lk.glow + lk.wash * facing.max(0.0)));
+        let c = mix(c, SHADE4, w * t * lk.deep * (-facing).max(0.0));
+        // The light on the rim falls off over several pixels: a shine on a
+        // rounded edge, never a line along it.
+        let f = (1.0 - depth * inv.spec).max(0.0);
+        let c = if f > 0.0 {
+            mix(c, WHITE4, f * f * self.shine(nx * ny, xs, ys))
         } else {
-            0.0
+            c
         };
-        let c = mix(mix(c, WHITE4, soft), SHADE4, deep);
-        mix(c, WHITE4, 1.0 - (1.0 - highlight) * (1.0 - rim))
+        let slack = (1.0 - depth * inv.text).max(0.0);
+        hold(c, lk, self.light, slack * slack)
     }
 
-    /// The one light on the rim: strongest at the top-left, a bounce at
-    /// the bottom-right, almost nothing between, so it never closes into
-    /// an outline.
+    /// The one light on the rim: strongest at the top-left corner, a
+    /// bounce at the bottom-right one, nothing between, so it never closes
+    /// into an outline.
     #[inline(always)]
-    fn light(&self, xs: f32, ys: f32) -> f32 {
+    ///
+    /// `turn` is the product of the normal's two parts: half on the
+    /// diagonal of those two corners, nothing along a straight side, which
+    /// gets a third of the light its place would.
+    fn shine(&self, turn: f32, xs: f32, ys: f32) -> f32 {
         let (g, lk, inv) = (&self.geo, &self.look, &self.inv);
-        let (kx, ky) = (xs * inv.key_x, ys * inv.key_y);
-        let e = (kx * kx + ky * ky).sqrt();
-        let key = if e <= 0.46 {
-            1.0 - e * (0.58 / 0.46)
-        } else {
-            (0.42 * (1.0 - (e - 0.46) * (1.0 / 0.54))).max(0.0)
-        };
-        let (bx, by) = ((g.w - xs) * inv.bounce_x, (g.h - ys) * inv.bounce_y);
-        let bounce = (1.0 - (bx * bx + by * by).sqrt()).max(0.0);
-        (lk.rim_base + lk.rim_key * key + lk.rim_bounce * bounce).min(1.0)
+        let key = (1.0 - (xs * xs + ys * ys).sqrt() * inv.key).max(0.0);
+        let (bx, by) = (g.w - xs, g.h - ys);
+        let bounce = (1.0 - (bx * bx + by * by).sqrt() * inv.bounce).max(0.0);
+        let round = 0.3 + 1.4 * turn.max(0.0);
+        (round * (lk.key * key * key + lk.bounce * bounce * bounce)).min(1.0)
     }
 
     /// The shadow's alpha at a point d outside the shape, where the

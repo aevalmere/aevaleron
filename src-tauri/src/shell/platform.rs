@@ -50,10 +50,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindowIndirect, IDC_ARROW, MSG, UPDATELAYEREDWINDOWINFO, WNDCLASSEXW,
+    GetSystemMetrics, GetWindowLongPtrW, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
+    LoadImageW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindowIndirect, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SYSTEM_METRICS_INDEX,
+    UPDATELAYEREDWINDOWINFO, WNDCLASSEXW,
 };
 
 /// The pixel a window is drawn in, and the frame's drawing: both live in
@@ -498,6 +500,26 @@ fn class_name() -> &'static [u16] {
     NAME.get_or_init(|| wide("AevaleronWindow"))
 }
 
+/// The number winresource gives the icon build.rs embeds.
+const ICON_ID: usize = 1;
+
+/// The exe's icon at a system size. The class carries it, so every window of
+/// ours has it wherever Windows shows a window's icon. Never freed: the class
+/// lives as long as the process.
+fn app_icon(width: SYSTEM_METRICS_INDEX, height: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: a resource id in place of a name, from our own module.
+    unsafe {
+        LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            ICON_ID as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(width),
+            GetSystemMetrics(height),
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
 fn register_classes() {
     // SAFETY: registering window classes with our own procedures.
     unsafe {
@@ -507,6 +529,8 @@ fn register_classes() {
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        wc.hIcon = app_icon(SM_CXICON, SM_CYICON);
+        wc.hIconSm = app_icon(SM_CXSMICON, SM_CYSMICON);
         wc.lpszClassName = class_name().as_ptr();
         RegisterClassExW(&wc);
 
@@ -1960,6 +1984,13 @@ pub fn run_loop() -> i32 {
 mod pixel_tests {
     use super::*;
     use slint::platform::software_renderer::{PremultipliedRgbaColor, TargetPixel};
+
+    /// Without the resource the windows would quietly get Windows' own icon.
+    #[test]
+    fn the_exe_carries_the_window_icon() {
+        assert!(!app_icon(SM_CXICON, SM_CYICON).is_null());
+        assert!(!app_icon(SM_CXSMICON, SM_CYSMICON).is_null());
+    }
 
     #[test]
     fn only_a_shadow_under_a_free_pointer_lets_the_mouse_through() {

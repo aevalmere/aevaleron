@@ -7,7 +7,7 @@
 // until the person sizes it.
 
 import { Theme, Motion, Glyph, Tip, IconButton, MenuRow, FocusRing, TipLayer } from "theme.slint";
-import { GlassSurface } from "glass.slint";
+import { GlassSurface, GlassFade } from "glass.slint";
 
 // One button in a row. "id" says what it does; Rust reads it back.
 export struct OutButton {
@@ -1184,7 +1184,7 @@ export component OutputWindow inherits Window {
         }
     }
 
-    GlassSurface {
+    surface := GlassSurface {
         slot: 0;
         // The window is opaque and DWM rounds it: the plate fills it.
         radius: 0px;
@@ -1426,28 +1426,34 @@ export component OutputWindow inherits Window {
 
                     // Scrolled: what leaves under the title bar fades out,
                     // so a line there is never sliced in half.
-                    Rectangle {
-                        property <color> tone: Theme.raised.mix(Theme.plate, 0.5);
+                    GlassFade {
+                        slot: 0;
+                        surface-x: surface.absolute-position.x;
+                        surface-y: surface.absolute-position.y;
+                        surface-w: surface.width;
+                        surface-h: surface.height;
+                        down: false;
+                        on: flick.content-y < -1px;
                         x: 0;
                         y: 0;
                         width: parent.width;
                         height: Theme.sp-5;
-                        background: @linear-gradient(180deg, self.tone 0%, self.tone.transparentize(1) 100%);
-                        opacity: flick.content-y < -1px ? 1 : 0;
-                        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
                     }
 
                     // More below: the last line in view fades out the
                     // same way, so the page never ends in a sliced one.
-                    Rectangle {
-                        property <color> tone: Theme.raised.mix(Theme.plate, 0.5);
+                    GlassFade {
+                        slot: 0;
+                        surface-x: surface.absolute-position.x;
+                        surface-y: surface.absolute-position.y;
+                        surface-w: surface.width;
+                        surface-h: surface.height;
+                        down: true;
+                        on: flick.content-y > root.lowest + 1px;
                         x: 0;
                         y: parent.height - self.height;
                         width: parent.width;
                         height: Theme.sp-5;
-                        background: @linear-gradient(180deg, self.tone.transparentize(1) 0%, self.tone 100%);
-                        opacity: flick.content-y > root.lowest + 1px ? 1 : 0;
-                        animate opacity { duration: Theme.fast; easing: Motion.ease-out; }
                     }
 
                     // New words are arriving below what is in view.
@@ -1614,7 +1620,12 @@ export component OutputWindow inherits Window {
             }
         }
 
-        panel := Rectangle {
+        // Glass (slot 1), thin, like the bar's menus: a pane over the
+        // window's own, with its shadow in the plate.
+        panel := GlassSurface {
+            slot: 1;
+            radius: Theme.r-card;
+            on: root.menu-open;
             property <length> want: min(menu-col.preferred-height, 360px * Theme.text-scale);
             width: min(root.width - 16px, 280px * Theme.text-scale);
             height: min(self.want, root.height - 16px);
@@ -1622,16 +1633,13 @@ export component OutputWindow inherits Window {
             y: root.menu-bottom + 4px + self.height <= root.height - 8px ? root.menu-bottom + 4px
                 : root.menu-top - 4px - self.height >= 8px ? root.menu-top - 4px - self.height
                 : max(8px, root.height - self.height - 8px);
-            background: Theme.raised;
-            border-radius: Theme.r-card;
-            drop-shadow-blur: Theme.shadow-blur;
-            drop-shadow-offset-y: Theme.shadow-y;
-            drop-shadow-color: Theme.shadow;
 
             TouchArea { }
 
+            // A little lighter than the window it is over.
             Rectangle {
-                border-radius: parent.border-radius;
+                border-radius: Theme.r-card;
+                background: Theme.glow;
                 clip: true;
                 Flickable {
                     width: parent.width;

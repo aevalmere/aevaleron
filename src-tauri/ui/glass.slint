@@ -1,7 +1,7 @@
 // Liquid glass (src/ui/glass.rs, the aeval-glass crate). A glass surface is
 // a picture, its "plate", made in Rust from what is behind the window:
-// blurred, bent at the rim, tinted with paper until text reads, with its
-// soft shadow in a margin round the shape. GlassSurface draws that plate
+// blurred, bent at the rim, light or dark after what is behind it, held to
+// where text reads, with its soft shadow in a margin round the shape. GlassSurface draws that plate
 // under whatever the page puts inside it.
 //
 // To use it, wrap a surface:
@@ -134,4 +134,56 @@ export component GlassSurface inherits Rectangle {
     }
 
     @children
+}
+
+// The melt at an edge of a scrolled page on glass: what scrolls under it
+// fades into the surface's own plate, drawn again over the words in strips
+// that grow stronger towards the edge. A colour cannot do it: the glass is
+// never one tone. Only for an opaque window, whose plate has no see-through
+// pixels. Until the plate fits, it is the paper GlassSurface shows.
+export component GlassFade inherits Rectangle {
+    in property <int> slot;
+    // The surface the plate belongs to: its place in the window, its size.
+    in property <length> surface-x;
+    in property <length> surface-y;
+    in property <length> surface-w;
+    in property <length> surface-h;
+    // Strongest at the bottom edge, not the top.
+    in property <bool> down;
+    // Something is scrolled past this edge.
+    in property <bool> on;
+
+    property <GlassPlate> plate: Glass.plates[root.slot];
+    property <bool> fits: !Glass.high-contrast && root.plate.w > 0 && abs((root.plate.sw - root.surface-w) / 1px) < 0.75 && abs((root.plate.sh - root.surface-h) / 1px) < 0.75;
+    property <color> paper: Glass.high-contrast ? Glass.hc-base : Theme.base;
+    property <int> strips: 10;
+    property <float> show: root.on ? 1 : 0;
+    animate show { duration: Theme.fast; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+
+    if root.show > 0 && root.fits: Rectangle {
+        for i in root.strips: Rectangle {
+            x: 0;
+            y: i * parent.height / root.strips;
+            width: parent.width;
+            height: parent.height / root.strips;
+            clip: true;
+            Image {
+                x: root.surface-x + root.plate.dx - root.absolute-position.x;
+                y: root.surface-y + root.plate.dy - root.absolute-position.y - parent.y;
+                width: root.plate.w;
+                height: root.plate.h;
+                source: root.plate.image;
+                image-fit: fill;
+                image-rendering: pixelated;
+                opacity: root.show * (root.down ? i + 1 : root.strips - i) / root.strips;
+            }
+        }
+    }
+    if root.show > 0 && !root.fits: Rectangle {
+        // A contrast theme's line at the window's edge stays whole.
+        x: Glass.high-contrast ? 1px : 0px;
+        width: parent.width - 2 * self.x;
+        opacity: root.show;
+        background: root.down ? @linear-gradient(180deg, root.paper.transparentize(1) 0%, root.paper 100%) : @linear-gradient(180deg, root.paper 0%, root.paper.transparentize(1) 100%);
+    }
 }

@@ -82,6 +82,16 @@ export component HistoryWindow inherits Window {
         }
     }
 
+    // The thumb shows while the list moves or the pointer is on it.
+    property <bool> thumb-awake: false;
+    idle := Timer {
+        interval: 1200ms;
+        running: root.thumb-awake;
+        triggered => {
+            root.thumb-awake = false;
+        }
+    }
+
     // The window is opaque and DWM rounds it: the plate fills it.
     GlassSurface {
         slot: 0;
@@ -212,6 +222,10 @@ export component HistoryWindow inherits Window {
             vertical-stretch: 1;
             lv := ListView {
                 accessible-label: "Conversations";
+                // The style's bar is a hard line beside the rim. The thumb
+                // below is the answer window's.
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
                 visible: root.list-shown;
                 for r[i] in root.rows: Rectangle {
                     height: r.header ? 40px * Theme.text-scale : 78px * Theme.text-scale;
@@ -306,6 +320,37 @@ export component HistoryWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            // There while the list moves or the pointer is on it, gone a
+            // moment after.
+            thumb := Rectangle {
+                property <length> over: lv.content-height - lv.visible-height;
+                property <length> at: lv.content-y;
+                changed at => {
+                    root.thumb-awake = true;
+                    idle.restart();
+                }
+                visible: root.list-shown && self.over > 1px;
+                width: thumb-touch.has-hover || thumb-touch.pressed ? 8px : 4px;
+                x: parent.width - self.width - 6px;
+                height: max(32px, lv.visible-height * (lv.visible-height / max(1px, lv.content-height)));
+                y: self.over > 0px ? max(0px, min(1, -lv.content-y / self.over) * (lv.visible-height - self.height)) : 0px;
+                border-radius: self.width / 2;
+                background: thumb-touch.pressed ? Theme.label-3 : Theme.fill-4;
+                opacity: root.thumb-awake || thumb-touch.has-hover || thumb-touch.pressed ? 1 : 0;
+                animate opacity { duration: Theme.reveal; easing: Motion.ease-out; }
+                animate width { duration: Theme.reduced-motion ? 0ms : Theme.fast; easing: Motion.ease-out; }
+
+                thumb-touch := TouchArea {
+                    // The margin the rows leave free, to the window's edge.
+                    x: parent.width + 6px - Theme.sp-3;
+                    width: Theme.sp-3;
+                    moved => {
+                        if (self.pressed) {
+                            lv.content-y = -max(0px, min(thumb.over, -lv.content-y + (self.mouse-y - self.pressed-y) * (thumb.over / max(1px, lv.visible-height - thumb.height))));
                         }
                     }
                 }
@@ -418,16 +463,22 @@ export component HistoryWindow inherits Window {
             root.menu-dismiss();
         }
     }
-    if root.menu-open: Rectangle {
+    // Glass (slot 1), thin, as the answer window's menu is. Always there,
+    // and shown when it is wanted (ui/glass.slint says why).
+    GlassSurface {
+        slot: 1;
+        radius: Theme.r-card;
+        on: root.menu-open;
+        visible: root.menu-open;
         width: 200px * Theme.text-scale;
         height: menu-col.preferred-height;
         x: max(4px, min(root.menu-x, root.width - self.width - 4px));
         y: max(4px, min(root.menu-y, root.height - self.height - 4px));
-        border-radius: Theme.r-card;
-        background: Theme.raised;
-        drop-shadow-blur: Theme.shadow-blur;
-        drop-shadow-color: Theme.shadow;
-        drop-shadow-offset-y: Theme.shadow-y;
+        // A little lighter than the window it is over.
+        Rectangle {
+            border-radius: Theme.r-card;
+            background: Theme.glow;
+        }
         menu-col := VerticalLayout {
             padding: Theme.sp-1;
             MenuRow {

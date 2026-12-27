@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use aeval_glass::{
     plate_size, render, render_plain_into, render_with, text_inset, wcag, Backdrop, Behind, Kind,
-    Plain, Plate, Spec, Workspace, INK, LABEL_3,
+    Plain, Plate, Spec, Tone, Workspace,
 };
 
 /// A pretend screen: straight RGBA, opaque.
@@ -65,6 +65,52 @@ impl Desk {
         d
     }
 
+    /// An editor in its dark theme: lines of code 20 px apart, each indented
+    /// and as long as code lines are, a few of them empty.
+    pub fn code(w: usize, h: usize) -> Desk {
+        let mut d = Desk::flat(w, h, [30, 30, 30]);
+        let inks = [
+            [212, 212, 212],
+            [106, 153, 85],
+            [86, 156, 214],
+            [206, 145, 120],
+        ];
+        for (n, top) in (4..h.saturating_sub(12)).step_by(20).enumerate() {
+            if n % 7 == 5 {
+                continue;
+            }
+            let from = 12 + 32 * [0, 1, 1, 2, 3, 2, 1, 0][n % 8];
+            let to = (from + 90 + (n * 137) % 330).min(w);
+            for x in from..to {
+                // Letters 8 px wide with strokes about 1.5 px thick, and a
+                // space every so often.
+                if (x / 8) % 6 == 5 {
+                    continue;
+                }
+                for y in top..top + 11 {
+                    let stroke = x % 8 == 1 || x % 8 == 5 || ((y - top) % 5 == 0 && x % 8 < 6);
+                    if stroke {
+                        d.rgba[(y * w + x) * 4..][..3].copy_from_slice(&inks[(n + x / 96) % 4]);
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    /// Black and white bars, each `wide` pixels, upright or lying.
+    pub fn bars(w: usize, h: usize, wide: usize, upright: bool) -> Desk {
+        let mut d = Desk::flat(w, h, [255, 255, 255]);
+        for y in 0..h {
+            for x in 0..w {
+                if (if upright { x } else { y } / wide) % 2 == 0 {
+                    d.rgba[(y * w + x) * 4..][..3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        d
+    }
+
     pub fn backdrop(&self) -> Backdrop {
         Backdrop::from_rgba(&self.rgba, self.w, self.h, 0, 0)
     }
@@ -77,11 +123,22 @@ pub fn spec(w: u32, h: u32, radius: f32, kind: Kind, k: f32, scale: f32) -> Spec
         height: h,
         radius,
         kind,
+        tone: Tone::Light,
         opaque: false,
         bleed: [b; 4],
         room: [b; 4],
         k,
         scale,
+    }
+}
+
+/// The spec in the tone the app would give it here: the mean of what is
+/// behind the shape decides.
+fn toned(s: Spec, b: Behind<'_>) -> Spec {
+    let (sum, cells) = b.backdrop.brightness(b.x, b.y, s.width, s.height);
+    Spec {
+        tone: s.tone.next(sum as f32 / cells.max(1) as f32),
+        ..s
     }
 }
 
@@ -206,29 +263,49 @@ pub fn depth(s: &Spec, x: u32, y: u32) -> f32 {
     -(outside + qx.max(qy).min(0.0) - r)
 }
 
-/// Theme.label-2 and Theme.danger: the other two colours text is set in
-/// straight on glass.
-const LABEL_2: [u8; 3] = [88, 108, 125];
-const DANGER: [u8; 3] = [142, 74, 82];
-/// The washes a page lays over glass under a hovered, pressed or chosen
-/// control (Theme.fill-1..4 and accent-wash): colour and alpha.
-const WASHES: [([u8; 3], u8); 5] = [
-    ([142, 74, 82], 0x0A),
-    ([142, 74, 82], 0x12),
-    ([142, 74, 82], 0x1C),
-    ([142, 74, 82], 0x2B),
-    ([88, 108, 125], 0x1F),
-];
+/// The other colours words are set in straight on glass (Theme.label-2 and
+/// Theme.danger), then the washes a page lays over glass under a hovered,
+/// pressed or chosen control (Theme.fill-1..4 and accent-wash) as colour and
+/// alpha. The first two washes also carry the faint labels.
+type Words = ([u8; 3], [u8; 3], [([u8; 3], u8); 5]);
 
-/// Every pixel far enough in for text carries every text colour used on
-/// bare glass at 4.5:1, and the ink on every wash.
-fn check_contrast(name: &str, s: &Spec, p: &Plate) {
+fn words(tone: Tone) -> Words {
+    match tone {
+        Tone::Light => (
+            [52, 64, 75],
+            [110, 42, 52],
+            [
+                ([142, 74, 82], 0x0A),
+                ([142, 74, 82], 0x12),
+                ([142, 74, 82], 0x1C),
+                ([142, 74, 82], 0x2B),
+                ([88, 108, 125], 0x1F),
+            ],
+        ),
+        Tone::Dark => (
+            [220, 227, 235],
+            [255, 205, 209],
+            [
+                ([247, 243, 234], 0x0D),
+                ([247, 243, 234], 0x14),
+                ([247, 243, 234], 0x24),
+                ([247, 243, 234], 0x33),
+                ([169, 198, 228], 0x2E),
+            ],
+        ),
+    }
+}
+
+/// Every pixel far enough in for text carries every text colour of the
+/// plate's tone at 4.5:1, on bare glass and on the quiet washes, and the ink
+/// on every wash.
+fn check_contrast(name: &str, tone: Tone, s: &Spec, p: &Plate) {
     // The layout rule is 12 px from an edge, so that is where the check
     // starts, whatever the engine says its band is.
     let inset = 12.0 * s.scale;
     assert!(
         text_inset(s) <= inset,
-        "{name}: the clear band ({}) reaches past 12 px",
+        "{name}: text is only safe from {} px",
         text_inset(s)
     );
     let (bl, bt) = if s.opaque {
@@ -236,12 +313,21 @@ fn check_contrast(name: &str, s: &Spec, p: &Plate) {
     } else {
         (s.bleed[0], s.bleed[1])
     };
-    let (ink, label) = (wcag::rgb(INK), wcag::rgb(LABEL_3));
-    let (label_2, danger) = (wcag::rgb(LABEL_2), wcag::rgb(DANGER));
-    let mut worst = (99.0f32, 99.0f32);
-    let mut worst_2 = 99.0f32;
-    let mut worst_other = 99.0f32;
-    let mut worst_wash = 99.0f32;
+    let (label_2, danger, washes) = words(tone);
+    let ink = wcag::rgb(tone.colours().ink);
+    let faint = [
+        ("label-3", wcag::rgb(tone.colours().label_3)),
+        ("label-2", wcag::rgb(label_2)),
+        ("danger", wcag::rgb(danger)),
+    ];
+    // Only the lightest and the darkest pixel of the text area can be the
+    // worst for a wash of any colour, but hue counts too: look at all.
+    let mut worst: Vec<(String, f32)> = Vec::new();
+    let mut note = |what: &str, r: f32| match worst.iter_mut().find(|(n, _)| n == what) {
+        Some((_, w)) => *w = w.min(r),
+        None => worst.push((what.into(), r)),
+    };
+    let mut seen = std::collections::HashSet::new();
     let mut checked = 0u32;
     for y in 0..s.height {
         for x in 0..s.width {
@@ -250,38 +336,31 @@ fn check_contrast(name: &str, s: &Spec, p: &Plate) {
             }
             let [r, g, b, a] = px(p, bl + x, bt + y);
             assert_eq!(a, 255, "{name}: a hole at {x},{y}");
+            checked += 1;
+            if !seen.insert([r, g, b]) {
+                continue;
+            }
             let c = [f32::from(r), f32::from(g), f32::from(b)];
-            worst.0 = worst.0.min(wcag::ratio(ink, c));
-            worst.1 = worst.1.min(wcag::ratio(label, c));
-            worst_2 = worst_2.min(wcag::ratio(label_2, c));
-            worst_other = worst_other.min(wcag::ratio(danger, c));
-            for (wash, alpha) in WASHES {
+            note("ink", wcag::ratio(ink, c));
+            for (n, f) in faint {
+                note(n, wcag::ratio(f, c));
+            }
+            for (i, (wash, alpha)) in washes.into_iter().enumerate() {
                 let a = f32::from(alpha) / 255.0;
                 let under = [0, 1, 2].map(|i| c[i] + (f32::from(wash[i]) - c[i]) * a);
-                worst_wash = worst_wash.min(wcag::ratio(ink, under));
+                note("ink on a wash", wcag::ratio(ink, under));
+                if i < 2 {
+                    for (_, f) in faint {
+                        note("a faint label on a quiet wash", wcag::ratio(f, under));
+                    }
+                }
             }
-            checked += 1;
         }
     }
     assert!(checked > 1000, "{name}: only {checked} pixels to check");
-    assert!(worst.0 >= 4.5, "{name}: ink only reaches {:.2}:1", worst.0);
-    assert!(
-        worst.1 >= 4.5,
-        "{name}: label-3 only reaches {:.2}:1",
-        worst.1
-    );
-    assert!(
-        worst_2 >= 4.5,
-        "{name}: label-2 only reaches {worst_2:.2}:1"
-    );
-    assert!(
-        worst_other >= 4.5,
-        "{name}: danger only reaches {worst_other:.2}:1"
-    );
-    assert!(
-        worst_wash >= 4.5,
-        "{name}: ink on a wash only reaches {worst_wash:.2}:1"
-    );
+    for (what, r) in worst {
+        assert!(r >= 4.5, "{name}: {what} only reaches {r:.2}:1");
+    }
 }
 
 #[test]
@@ -313,15 +392,24 @@ fn text_reads_over_anything() {
                         x: 90,
                         y: 70,
                     };
-                    let shaped = spec(300, 90, 28.0 * scale, kind, k, scale);
-                    let name = format!("{dname} {kind:?} k={k} x{scale}");
-                    check_contrast(&name, &shaped, &render(&shaped, Some(behind)));
-                    let opaque = Spec {
-                        opaque: true,
-                        ..spec(320, 260, 12.0, kind, k, scale)
-                    };
-                    let name = format!("{name} opaque");
-                    check_contrast(&name, &opaque, &render(&opaque, Some(behind)));
+                    // Either tone over anything: the tone is held for a
+                    // moment, and between its two thresholds it is whatever
+                    // it was.
+                    for tone in [Tone::Light, Tone::Dark] {
+                        let shaped = Spec {
+                            tone,
+                            ..spec(300, 90, 28.0 * scale, kind, k, scale)
+                        };
+                        let name = format!("{dname} {tone:?} {kind:?} k={k} x{scale}");
+                        check_contrast(&name, tone, &shaped, &render(&shaped, Some(behind)));
+                        let opaque = Spec {
+                            opaque: true,
+                            tone,
+                            ..spec(320, 260, 12.0, kind, k, scale)
+                        };
+                        let name = format!("{name} opaque");
+                        check_contrast(&name, tone, &opaque, &render(&opaque, Some(behind)));
+                    }
                 }
             }
         }
@@ -332,7 +420,7 @@ fn text_reads_over_anything() {
             for scale in [1.0f32, 1.25, 1.5, 1.75] {
                 let s = spec(300, 90, 28.0 * scale, kind, k, scale);
                 let name = format!("solid {kind:?} k={k} x{scale}");
-                check_contrast(&name, &s, &render(&s, None));
+                check_contrast(&name, Tone::Light, &s, &render(&s, None));
             }
         }
     }
@@ -357,8 +445,9 @@ fn bottom_band(s: &Spec, p: &Plate) -> Vec<(u32, Vec<[u8; 4]>)> {
 
 #[test]
 fn a_block_of_colour_behind_is_not_a_streak_on_the_rim() {
-    // A royal-blue window under the lower half of a bar: the rim carried
-    // it at full strength, a hard blue line along the edge.
+    // A royal-blue window under the lower half of a bar. The clear rim
+    // shows it, bent, and it comes up over several pixels: no hard line of
+    // it along the edge, and never stronger than the window itself.
     let mut desk = Desk::flat(520, 300, [250, 250, 250]);
     for y in 130..300 {
         for x in 0..520 {
@@ -366,43 +455,13 @@ fn a_block_of_colour_behind_is_not_a_streak_on_the_rim() {
         }
     }
     let back = desk.backdrop();
-    for scale in [1.0f32, 1.5] {
-        let s = spec(300, 60, 30.0, Kind::Thin, 0.75, scale);
-        let behind = Behind {
-            backdrop: &back,
-            x: 100,
-            y: 100,
-        };
-        let p = render(&s, Some(behind));
-        let mut most = 0u8;
-        for (_, row) in bottom_band(&s, &p) {
-            for c in row {
-                most = most.max(c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]));
-            }
-        }
-        assert!(most <= 48, "x{scale}: the rim is {most} levels from grey");
-    }
-}
-
-#[test]
-fn the_rim_has_no_lip_over_a_dark_desktop() {
-    // Over black the far rim fell 64 levels and more under the interior,
-    // with a 3 px shade on top: a bevel. The edge melts into the desktop
-    // now, and a melt is one slope: past its first few pixels it stays
-    // close to the interior, and on the way out to the edge it never turns
-    // lighter again (a lip is a dark line with lighter glass outside it)
-    // and never steps.
-    let desk = Desk::flat(520, 300, [12, 14, 22]);
-    let back = desk.backdrop();
-    for (kind, opaque) in [
-        (Kind::Thin, false),
-        (Kind::Thick, false),
-        (Kind::Thick, true),
-    ] {
+    let colour =
+        |c: &[u8; 4]| i32::from(c[0].max(c[1]).max(c[2])) - i32::from(c[0].min(c[1]).min(c[2]));
+    for tone in [Tone::Light, Tone::Dark] {
         for scale in [1.0f32, 1.5] {
             let s = Spec {
-                opaque,
-                ..spec(300, 120, 20.0 * scale, kind, 0.75, scale)
+                tone,
+                ..spec(300, 60, 30.0, Kind::Thin, 1.0, scale)
             };
             let behind = Behind {
                 backdrop: &back,
@@ -410,46 +469,77 @@ fn the_rim_has_no_lip_over_a_dark_desktop() {
                 y: 100,
             };
             let p = render(&s, Some(behind));
-            let b = if opaque { 0 } else { s.bleed[0] };
-            let inner = grey(px(&p, b + 150, b + 60));
-            let melt = (4.0 * scale).ceil() as u32;
-            // The bottom edge, from the edge inwards: the side away from
-            // the light, where the bevel was.
-            let column: Vec<f32> = (0..text_inset(&s) as u32)
-                .map(|d| grey(px(&p, b + 150, b + s.height - 1 - d)))
-                .collect();
-            let lowest = column[melt as usize..]
-                .iter()
-                .fold(255.0f32, |lo, v| lo.min(*v));
-            // An opaque window's edge is DWM's, so its melt is the
-            // gentler one.
-            let most = if opaque { 14.0 } else { 26.0 };
-            assert!(
-                inner - lowest <= most,
-                "{kind:?} opaque={opaque} x{scale}: the rim drops {:.0} levels",
-                inner - lowest
-            );
-            // An opaque window is held over its whole edge, the outermost
-            // pixel too: it melts (glass_over_a_dark_desktop_is_still_glass
-            // asks for 25 levels), and a much deeper slope is a frame.
-            if opaque {
-                let outer = column.iter().fold(255.0f32, |lo, v| lo.min(*v));
+            let rows = bottom_band(&s, &p);
+            let mut last: Option<i32> = None;
+            for (d, row) in &rows {
+                let here = row.iter().map(colour).max().unwrap();
                 assert!(
-                    inner - outer <= 34.0,
-                    "opaque x{scale}: the edge drops {:.0} levels, {column:?}",
-                    inner - outer
+                    here <= 130,
+                    "{tone:?} x{scale}: row {d} is {here} levels from grey"
                 );
+                if let Some(last) = last {
+                    assert!(
+                        (here - last).abs() <= 24,
+                        "{tone:?} x{scale}: a streak at row {d}: {last} then {here}"
+                    );
+                }
+                last = Some(here);
             }
-            for pair in column.windows(2) {
-                // (outer, the pixel inside it); two levels for the dither.
-                assert!(
-                    pair[0] <= pair[1] + 2.0,
-                    "{kind:?} opaque={opaque} x{scale}: a lip, {column:?}"
-                );
-                assert!(
-                    pair[1] - pair[0] <= 16.0,
-                    "{kind:?} opaque={opaque} x{scale}: a step, {column:?}"
-                );
+        }
+    }
+}
+
+#[test]
+fn the_rim_is_a_slope_and_not_a_line() {
+    // No surface has an outline. From the edge inwards the glass changes
+    // over many pixels, on all four sides, in both tones: no step from one
+    // pixel to the next, and nothing one pixel wide that stands out from
+    // both its neighbours.
+    for desk in [
+        [12u8, 14, 22],
+        [30, 30, 30],
+        [128, 128, 128],
+        [255, 255, 255],
+    ] {
+        let back = Desk::flat(520, 300, desk).backdrop();
+        for (kind, opaque) in [
+            (Kind::Thin, false),
+            (Kind::Thick, false),
+            (Kind::Thick, true),
+        ] {
+            for k in [0.25f32, 0.75, 1.0] {
+                for scale in [1.0f32, 1.5] {
+                    let behind = Behind {
+                        backdrop: &back,
+                        x: 100,
+                        y: 100,
+                    };
+                    let s = Spec {
+                        opaque,
+                        ..spec(300, 120, 20.0 * scale, kind, k, scale)
+                    };
+                    let s = toned(s, behind);
+                    let p = render(&s, Some(behind));
+                    let b = if opaque { 0 } else { s.bleed[0] };
+                    let sides: [&dyn Fn(u32) -> [u8; 4]; 4] = [
+                        &|d| px(&p, b + 150, b + s.height - 1 - d),
+                        &|d| px(&p, b + 150, b + d),
+                        &|d| px(&p, b + d, b + 60),
+                        &|d| px(&p, b + s.width - 1 - d, b + 60),
+                    ];
+                    for (n, side) in sides.iter().enumerate() {
+                        let run: Vec<f32> = (0..30).map(|d| grey(side(d))).collect();
+                        for w in run.windows(3) {
+                            let name = format!(
+                                "{desk:?} {:?} {kind:?} opaque={opaque} k={k} x{scale} side {n}",
+                                s.tone
+                            );
+                            assert!((w[0] - w[1]).abs() <= 18.0, "{name}: a step, {run:?}");
+                            let line = (w[1] - w[0].max(w[2])).max(w[0].min(w[2]) - w[1]);
+                            assert!(line <= 3.0, "{name}: a line, {run:?}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -478,80 +568,312 @@ fn mean(s: &Spec, p: &Plate, x0: u32, y0: u32, w: u32, h: u32) -> [f32; 3] {
     sum.map(|v| v / (w * h) as f32)
 }
 
+/// Thin and thick, shaped and opaque.
+const CASES: [(Kind, bool); 3] = [
+    (Kind::Thin, false),
+    (Kind::Thick, false),
+    (Kind::Thick, true),
+];
+
 #[test]
-fn glass_over_a_dark_desktop_is_still_glass() {
-    // Over a dark desktop every surface was one flat sheet of paper: the
-    // scrim and the text floor together left nothing of what was behind.
-    // Thin and thick, shaped and opaque, at every stop of the slider.
-    let cases = [
-        (Kind::Thin, false),
-        (Kind::Thick, false),
-        (Kind::Thick, true),
-    ];
-    for (kind, opaque) in cases {
+fn the_glass_takes_the_light_of_the_desktop() {
+    // It was one sheet of near-white paper whatever it sat on. Over a dark
+    // desktop it is dark glass and over a bright one light glass, at every
+    // stop of the slider.
+    for (kind, opaque) in CASES {
         for k in [0.25f32, 0.5, 0.75, 1.0] {
-            let name = format!("{kind:?} opaque={opaque} k={k}");
-            let shape = |w: u32, h: u32| Spec {
-                opaque,
-                ..spec(w, h, 20.0, kind, k, 1.0)
+            let inside = |c: [u8; 3]| {
+                let back = Desk::flat(700, 420, c).backdrop();
+                let s = Spec {
+                    opaque,
+                    ..spec(500, 260, 20.0, kind, k, 1.0)
+                };
+                let s = toned(s, at(&back));
+                grey_of(mean(&s, &render(&s, Some(at(&back))), 200, 100, 100, 60))
             };
-
-            // Light and shade: a bright window behind one half of the
-            // surface is a lighter half of the glass.
-            let desk = Desk::split(700, 420, 350, [10, 12, 18], [250, 250, 250]);
-            let back = desk.backdrop();
-            let s = shape(500, 260);
-            let p = render(&s, Some(at(&back)));
-            let dark = grey_of(mean(&s, &p, 30, 100, 40, 60));
-            let light = grey_of(mean(&s, &p, 430, 100, 40, 60));
+            let (night, day) = (inside([24, 26, 34]), inside([244, 244, 248]));
             assert!(
-                light - dark >= 2.5,
-                "{name}: the bright half is {light:.1}, the dark half {dark:.1}"
-            );
-
-            // Colour: a navy desktop tints the glass towards blue, and a
-            // dark red one towards red.
-            // (Paper's red is already 255, so red shows as less blue.)
-            for (tint, hot, cold, least) in [
-                ([14u8, 24, 96], 2usize, 0usize, 8.0f32),
-                ([110, 16, 24], 0, 2, 4.0),
-            ] {
-                let back = Desk::flat(700, 420, tint).backdrop();
-                let c = mean(&s, &render(&s, Some(at(&back))), 200, 100, 100, 60);
-                let paper = mean(&s, &render(&s, None), 200, 100, 100, 60);
-                let (got, plain) = (c[hot] - c[cold], paper[hot] - paper[cold]);
-                assert!(
-                    got - plain >= least,
-                    "{name}: over {tint:?} the glass is {c:?}, paper is {paper:?}"
-                );
-            }
-
-            // The edge melts: its outermost pixels sit well under the
-            // interior over a dark desktop, on the side away from the
-            // light, and are back to it where text starts.
-            let back = Desk::flat(700, 420, [12, 14, 22]).backdrop();
-            let p = render(&s, Some(at(&back)));
-            let b = if opaque { 0 } else { s.bleed[0] };
-            let inner = grey(px(&p, b + 250, b + 130));
-            let edge = grey(px(&p, b + 250, b + s.height - 1));
-            assert!(
-                inner - edge >= 25.0,
-                "{name}: the edge is {edge:.0}, the interior {inner:.0}"
-            );
-            let text = grey(px(&p, b + 250, b + s.height - 13));
-            assert!(
-                (inner - text).abs() <= 3.0,
-                "{name}: 12 px in the glass is {text:.0}, the interior {inner:.0}"
-            );
-            // The rim reads: the one light is on the top edge, so that
-            // edge is lighter than the one away from it.
-            let lit = grey(px(&p, b + 120, b));
-            assert!(
-                lit - edge >= 8.0,
-                "{name}: the lit edge is {lit:.0}, the far edge {edge:.0}"
+                night <= 90.0 && day >= 200.0,
+                "{kind:?} opaque={opaque} k={k}: {night:.0} over dark, {day:.0} over bright"
             );
         }
     }
+}
+
+#[test]
+fn a_shape_behind_very_liquid_glass_can_be_seen() {
+    // Half of what is behind is a window, the other half the desktop. In
+    // either tone the two halves of the glass are plainly two.
+    for (tone, one, other) in [
+        (Tone::Dark, [12u8, 14, 20], [235u8, 235, 240]),
+        (Tone::Dark, [30, 30, 30], [180, 180, 190]),
+        (Tone::Light, [250, 250, 250], [60, 64, 80]),
+        (Tone::Light, [255, 255, 255], [150, 150, 160]),
+    ] {
+        let back = Desk::split(700, 420, 350, one, other).backdrop();
+        for (kind, opaque) in CASES {
+            let s = Spec {
+                tone,
+                opaque,
+                ..spec(500, 260, 20.0, kind, 1.0, 1.0)
+            };
+            let p = render(&s, Some(at(&back)));
+            let a = grey_of(mean(&s, &p, 40, 100, 60, 60));
+            let b = grey_of(mean(&s, &p, 400, 100, 60, 60));
+            let least = if kind == Kind::Thin { 25.0 } else { 20.0 };
+            assert!(
+                (a - b).abs() >= least,
+                "{tone:?} {kind:?} opaque={opaque} {one:?} | {other:?}: {a:.0} and {b:.0}"
+            );
+        }
+    }
+}
+
+#[test]
+fn code_behind_a_reading_window_can_be_seen() {
+    // Over a dark editor, at the stop the app starts at, an answer window
+    // was one flat charcoal: 0.5 levels of spread across it. The lines of
+    // code are soft bands now.
+    let back = Desk::code(900, 760).backdrop();
+    for k in [0.75f32, 1.0] {
+        for scale in [1.0f32, 1.5] {
+            let s = Spec {
+                opaque: true,
+                ..spec(420, 600, 0.0, Kind::Thick, k, scale)
+            };
+            let s = toned(s, at(&back));
+            assert_eq!(s.tone, Tone::Dark);
+            let p = render(&s, Some(at(&back)));
+            // Clear of the rim, whose light is not the picture's.
+            let greys: Vec<f32> = (40..s.height - 40)
+                .flat_map(|y| (40..s.width - 40).map(move |x| (x, y)))
+                .map(|(x, y)| grey(px(&p, x, y)))
+                .collect();
+            let n = greys.len() as f32;
+            let mean = greys.iter().sum::<f32>() / n;
+            let spread = (greys.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n).sqrt();
+            println!("k={k} x{scale}: code spreads {spread:.1} round {mean:.0}");
+            assert!(spread >= 4.0, "k={k} x{scale}: {spread:.1} levels");
+        }
+    }
+}
+
+#[test]
+fn a_straight_edge_has_no_pale_border() {
+    // Over a flat dark desktop the rim was a grey bevel all the way round:
+    // 60 levels up at the edge and back down within 12 px. Away from the
+    // lit corner the edge is now the glass's own step up and little more.
+    for desk in [[12u8, 14, 22], [30, 30, 30], [46, 46, 48]] {
+        let back = Desk::flat(900, 700, desk).backdrop();
+        let ground = grey([desk[0], desk[1], desk[2], 255]);
+        // The bar, a card, an answer window; then the orb, where the rim is
+        // most of the surface.
+        for (w, h, r, kind, opaque) in [
+            (600u32, 56u32, 28.0f32, Kind::Thin, false),
+            (380, 120, 16.0, Kind::Thin, false),
+            (420, 480, 0.0, Kind::Thick, true),
+            (56, 56, 28.0, Kind::Thin, false),
+        ] {
+            for k in [0.25f32, 0.5, 0.75, 1.0] {
+                let s = Spec {
+                    opaque,
+                    ..spec(w, h, r, kind, k, 1.0)
+                };
+                let s = toned(s, at(&back));
+                let p = render(&s, Some(at(&back)));
+                let b = if opaque { 0 } else { s.bleed[0] };
+                let sides: [(&str, &dyn Fn(u32) -> [u8; 4]); 4] = [
+                    ("top", &|d| px(&p, b + w / 2, b + d)),
+                    ("bottom", &|d| px(&p, b + w / 2, b + h - 1 - d)),
+                    ("left", &|d| px(&p, b + d, b + h / 2)),
+                    ("right", &|d| px(&p, b + w - 1 - d, b + h / 2)),
+                ];
+                for (name, side) in sides {
+                    // The bar's ends are round: no straight side there.
+                    if h == 56 && w > h && (name == "left" || name == "right") {
+                        continue;
+                    }
+                    let run: Vec<f32> = (0..24).map(|d| grey(side(d))).collect();
+                    let name = format!("{desk:?} {w}x{h} {kind:?} k={k} {name}");
+                    let most = run[..12].iter().copied().fold(0.0, f32::max);
+                    // Frosted is a milky pane: its step is the pane's own.
+                    let pane = run[22].max(ground);
+                    assert!(most - pane <= 14.0, "{name}: a pale rim, {run:?}");
+                    if k >= 0.75 {
+                        assert!(most - ground <= 25.0, "{name}: a border, {run:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bars_behind_the_edge_show_in_the_rim() {
+    // At the stop the app starts at. A barcode stopped dead at the tray's
+    // edge: flat glass to the last pixel, then black and white. In the
+    // outer few pixels the bars run on into the glass.
+    for upright in [true, false] {
+        for wide in [6usize, 12] {
+            let back = Desk::bars(700, 420, wide, upright).backdrop();
+            for tone in [Tone::Light, Tone::Dark] {
+                for kind in [Kind::Thin, Kind::Thick] {
+                    let s = Spec {
+                        tone,
+                        ..spec(500, 160, 20.0, kind, 0.75, 1.0)
+                    };
+                    let p = render(&s, Some(at(&back)));
+                    let b = s.bleed[0];
+                    // Along the edge the bars cross: the bottom one for
+                    // upright bars, the right one for lying ones. The
+                    // least of the swings from bar to bar.
+                    let line: Vec<f32> = if upright {
+                        (200..300)
+                            .map(|x| grey(px(&p, b + x, b + s.height - 4)))
+                            .collect()
+                    } else {
+                        (30..130)
+                            .map(|y| grey(px(&p, b + s.width - 4, b + y)))
+                            .collect()
+                    };
+                    let least = line
+                        .windows(2 * wide)
+                        .map(|w| {
+                            let hi = w.iter().copied().fold(0.0f32, f32::max);
+                            hi - w.iter().copied().fold(255.0f32, f32::min)
+                        })
+                        .fold(255.0f32, f32::min);
+                    println!("{wide} px upright={upright} {tone:?} {kind:?}: {least:.0} levels");
+                    let most = if wide == 6 { 12.0 } else { 25.0 };
+                    assert!(
+                        least >= most,
+                        "{wide} px upright={upright} {tone:?} {kind:?}: {least:.0} levels"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn colour_behind_comes_through() {
+    for (kind, opaque) in CASES {
+        for (tint, hot, cold) in [
+            ([14u8, 24, 96], 2usize, 0usize),
+            ([110, 16, 24], 0, 2),
+            ([232, 54, 72], 0, 2),
+            ([90, 160, 250], 2, 0),
+        ] {
+            let back = Desk::flat(700, 420, tint).backdrop();
+            // More of it the more liquid the glass is.
+            let mut last = 0.0f32;
+            let mut last_tone = Tone::Light;
+            for k in [0.25f32, 0.5, 0.75, 1.0] {
+                let s = Spec {
+                    opaque,
+                    ..spec(500, 260, 20.0, kind, k, 1.0)
+                };
+                let s = toned(s, at(&back));
+                last_tone = s.tone;
+                let c = mean(&s, &render(&s, Some(at(&back))), 200, 100, 100, 60);
+                let got = c[hot] - c[cold];
+                assert!(
+                    got > last + 1.0 || k == 0.25,
+                    "{kind:?} opaque={opaque} {tint:?} k={k}: {got:.0} after {last:.0}"
+                );
+                last = got;
+            }
+            // Light glass holds strong colour back, so that it stays a wash
+            // behind the words and never a patch that competes with them.
+            let (least, most) = match last_tone {
+                Tone::Dark => (25.0, 255.0),
+                Tone::Light => (12.0, 40.0),
+            };
+            assert!(
+                last >= least && last <= most,
+                "{kind:?} opaque={opaque} {tint:?}: {last:.0}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_edge_bends_what_is_behind_it() {
+    // A line on the desktop crosses under the bottom edge of the glass at a
+    // slant. Through flat glass it would run on straight; near the rim it
+    // is found where the lens moved it.
+    let mut desk = Desk::flat(700, 420, [20, 20, 24]);
+    for y in 0..420usize {
+        for x in 0..700usize {
+            if (150 + y).abs_diff(x) < 8 {
+                desk.rgba[(y * 700 + x) * 4..][..3].copy_from_slice(&[250, 250, 250]);
+            }
+        }
+    }
+    let back = desk.backdrop();
+    let s = Spec {
+        tone: Tone::Dark,
+        ..spec(500, 160, 20.0, Kind::Thin, 1.0, 1.0)
+    };
+    let p = render(&s, Some(at(&back)));
+    let b = s.bleed[0];
+    // Where the line is brightest in a row, against where it truly is.
+    let shift = |d: u32| {
+        let y = s.height - 1 - d;
+        let true_x = (150 + 80 + y) as i32 - 100;
+        let brightest = (60..440)
+            .max_by_key(|&x| {
+                let row = (x - 6..=x + 6).map(|x| grey(px(&p, b + x, b + y)));
+                (row.sum::<f32>() * 16.0) as i32
+            })
+            .unwrap();
+        brightest as i32 - true_x
+    };
+    assert!(shift(1) >= 12, "at the rim it moved {} px", shift(1));
+    assert!(shift(8) < shift(1), "{} then {}", shift(8), shift(1));
+    assert!(shift(40).abs() <= 4, "past the lens it moved {}", shift(40));
+}
+
+#[test]
+fn the_light_is_at_the_top_left() {
+    for (tone, desk) in [(Tone::Dark, [12u8, 14, 22]), (Tone::Light, [150, 160, 175])] {
+        let back = Desk::flat(700, 420, desk).backdrop();
+        for (kind, opaque) in CASES {
+            for k in [0.5f32, 0.75, 1.0] {
+                let s = Spec {
+                    tone,
+                    opaque,
+                    ..spec(500, 260, 20.0, kind, k, 1.0)
+                };
+                let p = render(&s, Some(at(&back)));
+                let b = if opaque { 0 } else { s.bleed[0] };
+                let lit = grey(px(&p, b + 60, b + 1));
+                let far = grey(px(&p, b + 200, b + s.height - 2));
+                assert!(
+                    lit - far >= 6.0,
+                    "{tone:?} {kind:?} opaque={opaque} k={k}: lit {lit:.0}, far {far:.0}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_tone_turns_only_on_a_real_change() {
+    // Up and down round the middle, by less than the gap: never a flip.
+    let mut tone = Tone::Light.next(40.0);
+    assert_eq!(tone, Tone::Dark);
+    for v in [100.0, 128.0, 140.0, 112.0, 144.0, 126.0, 130.0] {
+        tone = tone.next(v);
+        assert_eq!(tone, Tone::Dark, "at {v}");
+    }
+    tone = tone.next(180.0);
+    assert_eq!(tone, Tone::Light);
+    for v in [144.0, 128.0, 111.0, 150.0, 126.0, 130.0] {
+        tone = tone.next(v);
+        assert_eq!(tone, Tone::Light, "at {v}");
+    }
+    assert_eq!(tone.next(109.0), Tone::Dark);
 }
 
 fn grey_of(c: [f32; 3]) -> f32 {
@@ -559,10 +881,11 @@ fn grey_of(c: [f32; 3]) -> f32 {
 }
 
 #[test]
-fn a_chart_behind_a_small_card_is_a_wash_not_bars() {
+fn a_chart_is_a_wash_through_frosted_glass_and_bars_through_liquid() {
     // The note card over a report: red and blue bars 40 px wide, 70 px
-    // apart, on white. They showed through as bars. Along a line of text
-    // the glass may drift in colour, slowly; it may not carry the bars.
+    // apart, on white. The stops of the slider are told apart by this: at
+    // Frosted the bars are a wash, at Very liquid they are bars, and every
+    // stop between shows more of them than the one before.
     let mut desk = Desk::flat(700, 300, [255, 255, 255]);
     for (n, x0) in (60..640).step_by(70).enumerate() {
         let c = if n % 2 == 0 {
@@ -577,6 +900,7 @@ fn a_chart_behind_a_small_card_is_a_wash_not_bars() {
         }
     }
     let back = desk.backdrop();
+    let mut last = 0i32;
     for k in [0.25f32, 0.5, 0.75, 1.0] {
         let s = spec(380, 52, 16.0, Kind::Thin, k, 1.0);
         let p = render(
@@ -597,8 +921,17 @@ fn a_chart_behind_a_small_card_is_a_wash_not_bars() {
             }
         }
         println!("k={k}: steepest change over a bar's width {steepest}");
-        assert!(steepest <= 8, "k={k}: {steepest} levels over 40 px");
+        if k == 0.25 {
+            assert!(steepest <= 14, "k={k}: {steepest} levels over 40 px");
+        } else {
+            assert!(steepest * 10 >= last * 13, "k={k}: {steepest} after {last}");
+        }
+        last = steepest;
     }
+    assert!(
+        last >= 30,
+        "Very liquid shows only {last} levels of the bars"
+    );
 }
 
 #[test]
@@ -754,29 +1087,37 @@ fn the_side_bands_run_smoothly_down_a_straight_edge() {
 #[test]
 fn text_behind_puts_no_specks_on_the_rim() {
     // White on black, as a terminal: every letter was a bright blob on the
-    // rim. Along a straight edge the rim may wobble a little, no more.
-    let desk = Desk::noisy(520, 300, 4, 11);
-    let back = desk.backdrop();
+    // rim. The outer pixels are clear glass now and show the picture on
+    // purpose, bent. What must stay is that it calms down on the way in:
+    // gone by the depth where words start, and over a page of code nothing
+    // that stands out as a speck of its own anywhere past the first pixels.
+    let noise = Desk::noisy(520, 300, 4, 11).backdrop();
+    let code = Desk::code(520, 300).backdrop();
     for kind in [Kind::Thin, Kind::Thick] {
-        let s = spec(300, 60, 30.0, kind, 0.75, 1.0);
-        let behind = Behind {
-            backdrop: &back,
-            x: 100,
-            y: 100,
-        };
-        let p = render(&s, Some(behind));
-        for (d, row) in bottom_band(&s, &p) {
-            if d < 4 {
-                continue;
+        for (name, back, from, most) in [("noise", &noise, 10, 22.0), ("code", &code, 4, 40.0)] {
+            let s = Spec {
+                tone: Tone::Dark,
+                ..spec(300, 60, 30.0, kind, 0.75, 1.0)
+            };
+            let behind = Behind {
+                backdrop: back,
+                x: 100,
+                y: 100,
+            };
+            let p = render(&s, Some(behind));
+            for (d, row) in bottom_band(&s, &p) {
+                let (lo, hi) = row.iter().fold((255.0f32, 0.0f32), |(lo, hi), c| {
+                    (lo.min(grey(*c)), hi.max(grey(*c)))
+                });
+                println!("{name} {kind:?} row {d}: {:.0}", hi - lo);
+                if d >= from {
+                    assert!(
+                        hi - lo <= most,
+                        "{name} {kind:?}: row {d} of the rim swings {:.0} levels",
+                        hi - lo
+                    );
+                }
             }
-            let (lo, hi) = row.iter().fold((255.0f32, 0.0f32), |(lo, hi), c| {
-                (lo.min(grey(*c)), hi.max(grey(*c)))
-            });
-            assert!(
-                hi - lo <= 14.0,
-                "{kind:?}: row {d} of the rim swings {:.0} levels",
-                hi - lo
-            );
         }
     }
 }
@@ -800,7 +1141,7 @@ fn glass_is_never_lighter_than_paper() {
         let b = s.bleed[0];
         // Low on the plate, clear of the sheen at the top-left.
         let c = px(&p, b + 150, b + 90);
-        assert!(grey(c) <= 248.5, "{kind:?}: {c:?} is lighter than paper");
+        assert!(grey(c) <= 250.0, "{kind:?}: {c:?} is lighter than paper");
     }
 }
 

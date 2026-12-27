@@ -304,7 +304,7 @@ fn out_row(r: &Row, picture: Image) -> OutRow {
     let rich = if r.rich.is_empty() {
         StyledText::default()
     } else {
-        StyledText::from_markdown(&r.rich).unwrap_or_else(|_| StyledText::from_plain_text(&r.text))
+        super::markdown::drawn(&r.rich).unwrap_or_else(|| StyledText::from_plain_text(&r.text))
     };
     OutRow {
         key: r.key.as_str().into(),
@@ -4589,9 +4589,9 @@ impl super::Page for OutputPage {
         }
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
+    fn theme(&self, _dark: bool, text_scale: f32) {
         self.scale.set(text_scale);
-        super::apply_theme(&self.ui, dark, text_scale);
+        super::apply_theme(&self.ui, text_scale);
     }
 
     fn probe(&self, key: &str) -> Value {

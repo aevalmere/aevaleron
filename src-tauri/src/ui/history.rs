@@ -866,9 +866,9 @@ impl super::Page for HistoryPage {
         }
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
+    fn theme(&self, _dark: bool, text_scale: f32) {
         self.scale.set(text_scale);
-        super::apply_theme(&self.ui, dark, text_scale);
+        super::apply_theme(&self.ui, text_scale);
     }
 
     fn probe(&self, key: &str) -> Value {

@@ -581,8 +581,8 @@ impl super::Page for AgentsPage {
         }
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
-        super::apply_theme(&self.ui, dark, text_scale);
+    fn theme(&self, _dark: bool, text_scale: f32) {
+        super::apply_theme(&self.ui, text_scale);
         // A new text size is a new height.
         if self.st.borrow().up {
             self.size();
@@ -699,8 +699,8 @@ impl super::Page for NotePage {
         }
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
-        super::apply_theme(&self.ui, dark, text_scale);
+    fn theme(&self, _dark: bool, text_scale: f32) {
+        super::apply_theme(&self.ui, text_scale);
     }
 
     fn probe(&self, key: &str) -> Value {

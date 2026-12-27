@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -38,6 +38,9 @@ const MAX_REQUEST: usize = 8 * 1024;
 
 const CONNECTED_PAGE: &str = "Aevaleron is connected. You can close this tab.";
 const FAILED_PAGE: &str = "Aevaleron couldn't connect. Go back to it and try again.";
+
+/// The app's icon at 16 and 32 px (tools/make-native-icon.py).
+const FAVICON: &[u8] = include_bytes!("../../icons/favicon.ico");
 
 const TIMED_OUT: &str = "Didn't hear back from OpenRouter. Try again, or paste a key instead.";
 const FAILED: &str = "OpenRouter didn't finish connecting. Try again, or paste a key instead.";
@@ -112,6 +115,24 @@ fn code_in(request_line: &str, state: &str) -> Option<String> {
     field("code").filter(|c| !c.trim().is_empty())
 }
 
+/// Whether the request is for the tab's icon: this path and nothing else.
+fn wants_icon(request_line: &str) -> bool {
+    let mut parts = request_line.split_whitespace();
+    parts.next() == Some("GET") && parts.next() == Some("/favicon.ico")
+}
+
+/// The page the tab ends on. It carries its icon inside: the listener is gone
+/// by the time the browser would come back to ask for one.
+fn page(text: &str) -> String {
+    let icon = STANDARD.encode(FAVICON);
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>Aevaleron</title>\
+         <link rel=\"icon\" href=\"data:image/x-icon;base64,{icon}\"></head>\
+         <body style=\"font:16px system-ui;margin:3rem\">{text}</body></html>"
+    )
+}
+
 async fn request_line(stream: &mut TcpStream) -> Option<String> {
     let mut seen = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -129,13 +150,17 @@ async fn request_line(stream: &mut TcpStream) -> Option<String> {
     text.lines().next().map(str::to_string)
 }
 
-async fn answer(stream: &mut TcpStream, status: &str, page: &str) {
-    let reply = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
-        page.len()
+const TEXT: &str = "text/plain; charset=utf-8";
+const HTML: &str = "text/html; charset=utf-8";
+const ICON: &str = "image/x-icon";
+
+async fn answer(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     );
-    let _ = stream.write_all(reply.as_bytes()).await;
+    let _ = stream.write_all(&[head.as_bytes(), body].concat()).await;
     let _ = stream.shutdown().await;
 }
 
@@ -185,17 +210,27 @@ async fn serve(
             continue;
         };
         let line = request_line(&mut stream).await;
+        if line.as_deref().is_some_and(wants_icon) {
+            answer(&mut stream, "200 OK", ICON, FAVICON).await;
+            continue;
+        }
         let Some(code) = line.and_then(|l| code_in(&l, state)) else {
-            answer(&mut stream, "404 Not Found", "Not found.").await;
+            answer(&mut stream, "404 Not Found", TEXT, b"Not found.").await;
             continue;
         };
         return match exchange(transport, &code, verifier, cancel).await {
             Some(key) => {
-                answer(&mut stream, "200 OK", CONNECTED_PAGE).await;
+                answer(&mut stream, "200 OK", HTML, page(CONNECTED_PAGE).as_bytes()).await;
                 Ok(key)
             }
             None => {
-                answer(&mut stream, "502 Bad Gateway", FAILED_PAGE).await;
+                answer(
+                    &mut stream,
+                    "502 Bad Gateway",
+                    HTML,
+                    page(FAILED_PAGE).as_bytes(),
+                )
+                .await;
                 Err(ConnectError::Failed)
             }
         };
@@ -280,13 +315,17 @@ mod tests {
         assert_eq!(field("state").as_deref(), Some("st"));
     }
 
-    async fn browser(port: u16, target: &str) -> String {
+    async fn request(port: u16, method: &str, target: &str) -> Vec<u8> {
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let req = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let req = format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
         out
+    }
+
+    async fn browser(port: u16, target: &str) -> String {
+        String::from_utf8(request(port, "GET", target).await).unwrap()
     }
 
     #[tokio::test]
@@ -336,7 +375,20 @@ mod tests {
         let port = callback.port().unwrap();
         let state = field("state");
 
-        assert!(browser(port, "/favicon.ico").await.contains("404"));
+        let icon = request(port, "GET", "/favicon.ico").await;
+        assert!(icon.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/x-icon\r\n"));
+        assert!(icon.ends_with(FAVICON));
+        assert_eq!(FAVICON[..4], [0, 0, 1, 0], "an .ico file");
+        // The icon's own path only; everything else is still turned away.
+        for (method, target) in [
+            ("POST", "/favicon.ico"),
+            ("GET", "/favicon.ico/x"),
+            ("GET", "/favicon.icon"),
+            ("GET", "/"),
+        ] {
+            let reply = request(port, method, target).await;
+            assert!(reply.starts_with(b"HTTP/1.1 404"), "{method} {target}");
+        }
         let wrong = browser(port, "/callback?code=evil&state=nope").await;
         assert!(wrong.contains("404"));
         assert!(endpoint.sent.lock().is_empty(), "a stranger gets no key");
@@ -344,7 +396,9 @@ mod tests {
         let good = format!("/callback?code=the-code&state={state}");
         let page = browser(port, &good).await;
         assert!(page.starts_with("HTTP/1.1 200"));
-        assert!(page.ends_with(CONNECTED_PAGE));
+        assert!(page.contains("Content-Type: text/html"));
+        assert!(page.contains("<link rel=\"icon\" href=\"data:image/x-icon;base64,AAAB"));
+        assert!(page.contains(&format!(">{CONNECTED_PAGE}</body>")));
         assert_eq!(flow.await.unwrap().unwrap(), "sk-or-v1-fake");
 
         let sent = endpoint.sent.lock();

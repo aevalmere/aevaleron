@@ -221,8 +221,8 @@ impl super::Page for VoicePillPage {
         }
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
-        super::apply_theme(&self.ui, dark, text_scale);
+    fn theme(&self, _dark: bool, text_scale: f32) {
+        super::apply_theme(&self.ui, text_scale);
     }
 
     fn probe(&self, key: &str) -> Value {
@@ -569,8 +569,8 @@ impl super::Page for RegionPage {
         }
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
-        super::apply_theme(&self.ui, dark, text_scale);
+    fn theme(&self, _dark: bool, text_scale: f32) {
+        super::apply_theme(&self.ui, text_scale);
     }
 
     fn probe(&self, key: &str) -> Value {
@@ -640,8 +640,8 @@ impl super::Page for LensPage {
         self.ui.set_chip(chip.into());
     }
 
-    fn theme(&self, dark: bool, text_scale: f32) {
-        super::apply_theme(&self.ui, dark, text_scale);
+    fn theme(&self, _dark: bool, text_scale: f32) {
+        super::apply_theme(&self.ui, text_scale);
     }
 
     fn probe(&self, key: &str) -> Value {
@@ -1254,7 +1254,7 @@ impl super::Page for BuddyPage {
     }
 
     fn theme(&self, dark: bool, text_scale: f32) {
-        super::apply_theme(&self.ui, dark, text_scale);
+        super::apply_theme(&self.ui, text_scale);
         let cached = matches!(&*self.arrow.borrow(), Some((d, _)) if *d == dark);
         if !cached {
             let img = arrow_image(dark);

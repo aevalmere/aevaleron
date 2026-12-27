@@ -1,11 +1,16 @@
 // DESIGN.md v2.2 in Aevalsistant's colours (aevalsistant docs/DESIGN.md):
 // warm paper, ink titles, slate secondary text and controls, blush for what
-// needs you, the maroon clip for what destroys. Like Aevalsistant it is
-// paper whatever Windows' app theme is (ui::dark() is always false); the
-// dark values stay for a later choice. Every page window sets text-scale
-// (Windows' text size times the app's own, ui:text-scale).
-// Contrast on paper: ink 11.2:1, slate (label-2) 5.8:1, label-3 5.6:1,
-// clip 6.1:1.
+// needs you, the maroon clip for what destroys. Each colour has a light and
+// a dark value, and which one a window wears is the tone of its glass:
+// "dark" follows what is behind the window (src/ui/glass.rs sets it in the
+// same turn as the plates), not Windows' app theme. Paper (the solid tier)
+// is always light. Every page window sets text-scale (Windows' text size
+// times the app's own, ui:text-scale).
+// The colours of words are deep in the light tone and pale in the dark one
+// so that the glass has room to show what is behind it: the engine lets it
+// be as dark (light tone) or as light (dark tone) as label-3 on fill-2
+// still reads at 4.5:1. label, label-3 and fill-2 are repeated in
+// glass/src/plate.rs (Tone::colours); a test keeps the two the same.
 //
 // The rules the tokens carry (lane liquid-L2):
 // - No outlines. A surface separates by space, a tone step, then a soft
@@ -17,8 +22,8 @@
 //   default curve is linear, so every "animate" names one.
 // - Slate (label-2, label-3, accent-text) is for text on bare glass or
 //   paper, and holds 4.5:1 there and on the two quiet washes (fill-1,
-//   fill-2) over the darkest the glass ever gets (the test
-//   ui::theme_tests::slate_reads_on_the_quiet_washes measures it). On a
+//   fill-2) over the darkest light glass and the lightest dark glass (the
+//   test ui::theme_tests::slate_reads_on_the_quiet_washes measures it). On a
 //   stronger wash (fill-3, fill-4, accent-wash) text is ink (label).
 // - Under a Windows contrast theme (high-contrast) every token takes the
 //   person's own colours, shadows go, and edge-width is 1 px: a control
@@ -26,6 +31,7 @@
 //   border-color: Theme.edge;" so it still has a shape.
 
 export global Theme {
+    // The tone of this window's glass. Only src/ui/glass.rs sets it.
     in-out property <bool> dark: false;
     in-out property <float> text-scale: 1.0;
 
@@ -40,32 +46,39 @@ export global Theme {
     in-out property <color> hc-gray: #A6A6A6;
     in-out property <color> hc-link: #8080FF;
     property <brush> hc-body: hc-window;
-    property <brush> paper-body: dark ? @linear-gradient(180deg, #2A3545 0%, #1A2331 100%) : @linear-gradient(180deg, #FFF9F6 0%, #FFF6F1 100%);
+    property <brush> paper-body: dark ? @linear-gradient(180deg, #363433 0%, #201E1E 100%) : @linear-gradient(180deg, #FFF9F6 0%, #FFF6F1 100%);
 
     // Surfaces: paper, a touch lighter for raised, the keycap tone for plates.
-    out property <color> base: high-contrast ? hc-window : dark ? #1A2331 : #FFF6F1;
+    // The dark ones are the grey of the dark glass (SMOKE in plate.rs): a
+    // menu on it looks like more of the same glass, not a blue box.
+    out property <color> base: high-contrast ? hc-window : dark ? #201E1E : #FFF6F1;
     out property <brush> body: high-contrast ? hc-body : paper-body;
-    out property <color> raised: high-contrast ? hc-window : dark ? #2A3545 : #FFFBF8;
-    out property <color> plate: high-contrast ? hc-window : dark ? #222C3B : #FBEBE3;
+    out property <color> raised: high-contrast ? hc-window : dark ? #363433 : #FFFBF8;
+    out property <color> plate: high-contrast ? hc-window : dark ? #2B2928 : #FBEBE3;
     // A group of rows on a sheet (Settings): a lighter wash than the sheet.
     // Under a contrast theme it is the window colour, set apart by its
     // edge (edge-width, edge), like every other surface.
-    out property <color> group: high-contrast ? hc-window : dark ? #F7F3EA0D : #FFFFFF70;
+    out property <color> group: high-contrast ? hc-window : dark ? #0000002E : #FFFFFF70;
 
-    // Labels: ink, slate, a softer slate. The two slates are dark enough
+    // Labels: ink, slate, a softer slate. The two slates are strong enough
     // to read on fill-1 and fill-2 as well as on bare glass.
-    out property <color> label: high-contrast ? hc-text : dark ? #F7F3EA : #3E3438;
-    out property <color> label-2: high-contrast ? hc-text : dark ? #C9D4E2 : #516373;
-    out property <color> label-3: high-contrast ? hc-text : dark ? #B4BFCE : #566674;
+    out property <color> label: high-contrast ? hc-text : dark ? #FBF7F0 : #231B1E;
+    out property <color> label-2: high-contrast ? hc-text : dark ? #DCE3EB : #34404B;
+    out property <color> label-3: high-contrast ? hc-text : dark ? #D2D9E2 : #3C4854;
     // The words of a control that is switched off.
     out property <color> disabled: high-contrast ? hc-gray : label-3;
 
     // Fills: warm ink washes on paper. 1 rests (a quiet control), 2 is a
     // control at rest or a hovered row, 3 is hover, 4 is pressed.
-    out property <color> fill-1: high-contrast ? hc-text.with-alpha(0.08) : dark ? #F7F3EA12 : #8E4A520A;
-    out property <color> fill-2: high-contrast ? hc-text.with-alpha(0.16) : dark ? #F7F3EA1F : #8E4A5212;
-    out property <color> fill-3: high-contrast ? hc-text.with-alpha(0.28) : dark ? #F7F3EA2E : #8E4A521C;
-    out property <color> fill-4: high-contrast ? hc-text.with-alpha(0.40) : dark ? #F7F3EA42 : #8E4A522B;
+    out property <color> fill-1: high-contrast ? hc-text.with-alpha(0.08) : dark ? #F7F3EA0D : #8E4A520A;
+    out property <color> fill-2: high-contrast ? hc-text.with-alpha(0.16) : dark ? #F7F3EA14 : #8E4A5212;
+    out property <color> fill-3: high-contrast ? hc-text.with-alpha(0.28) : dark ? #F7F3EA24 : #8E4A521C;
+    out property <color> fill-4: high-contrast ? hc-text.with-alpha(0.40) : dark ? #F7F3EA33 : #8E4A522B;
+    // A switch that is off: the knob on its track (fill-4). A paper knob on
+    // light glass; on dark glass a pale one, or it is a hole in the track.
+    out property <color> knob: high-contrast ? hc-window : dark ? #D2D9E2 : #FFFBF8;
+    // A little more light on a whole surface the pointer is on.
+    out property <color> glow: high-contrast ? hc-text.with-alpha(0.08) : dark ? #FFFFFF0D : #FFFFFF59;
     // A divider inside a surface. Not an edge: surfaces have no outline.
     out property <color> hairline: high-contrast ? hc-text : dark ? #F7F3EA1A : #F0DDD3;
     // The edge a control or a surface draws under a contrast theme, where
@@ -74,19 +87,19 @@ export global Theme {
     out property <color> edge: label;
 
     // Accent: slate for controls (switches, the prominent button, focus).
-    out property <color> accent: high-contrast ? hc-highlight : dark ? #A9C6E4 : #586C7D;
-    out property <color> accent-hover: high-contrast ? hc-highlight : dark ? #B9D2EC : #4F6273;
-    out property <color> accent-text: high-contrast ? hc-link : dark ? #CFE0F1 : #516373;
+    out property <color> accent: high-contrast ? hc-highlight : dark ? #A9C6E4 : #4C5F70;
+    out property <color> accent-hover: high-contrast ? hc-highlight : dark ? #B9D2EC : #435566;
+    out property <color> accent-text: high-contrast ? hc-link : dark ? #D8E5F3 : #34404B;
     out property <color> on-accent: high-contrast ? hc-highlight-text : dark ? #16202D : #FFF6F1;
     out property <color> accent-wash: high-contrast ? hc-highlight.with-alpha(0.30) : dark ? #A9C6E42E : #586C7D1F;
-    out property <color> signal: high-contrast ? hc-highlight : dark ? #5E86B4 : #46586A;
+    out property <color> signal: high-contrast ? hc-highlight : dark ? #C4D9EF : #384A5B;
     // Blush: the "needs you" dot and the selection.
     out property <color> blush: high-contrast ? hc-highlight : #E9A9AE;
     // Slate hair: the "done" dot, and the elbows under a session.
     out property <color> slate-soft: high-contrast ? hc-text : dark ? #9DB0B9 : #9DB0B9;
     out property <color> slate-mist: high-contrast ? hc-gray : dark ? #586C7D : #C9D5DA;
-    out property <color> danger: high-contrast ? hc-text : dark ? #F2A0A8 : #8E4A52;
-    out property <color> selection: high-contrast ? hc-highlight.with-alpha(0.5) : dark ? #A9C6E466 : #E9A9AE66;
+    out property <color> danger: high-contrast ? hc-text : dark ? #FFCDD1 : #6E2A34;
+    out property <color> selection: high-contrast ? hc-highlight.with-alpha(0.5) : dark ? #A9C6E440 : #E9A9AE66;
 
     // Shadows are the ink, thinned: never a colour of their own. "shadow"
     // lifts what floats (a menu, a tooltip, a card); "shadow-soft" is the
@@ -102,7 +115,7 @@ export global Theme {
 
     // The focus ring, one recipe (FocusRing below draws it): 2 px of slate,
     // 2 px clear of the control, following its corners. Keyboard focus only.
-    out property <color> focus-ring: high-contrast ? hc-text : dark ? #CFE0F1 : #586C7D;
+    out property <color> focus-ring: high-contrast ? hc-text : dark ? #CFE0F1 : #46586A;
     out property <length> focus-width: 2px;
     out property <length> focus-gap: 2px;
 
@@ -742,7 +755,9 @@ export component Button inherits Rectangle {
         text: root.text;
         font-size: Theme.t-small;
         font-weight: 600;
-        color: !root.enabled ? Theme.disabled : root.prominent ? Theme.on-accent : root.danger ? Theme.danger : Theme.label;
+        color: !root.enabled ? Theme.disabled : root.prominent ? Theme.on-accent : // On the washes of a hover and a press the words are ink,
+            // as on every strong wash: only the resting button is red.
+            root.danger && !btn-touch.has-hover && !btn-touch.pressed ? Theme.danger : Theme.label;
         horizontal-alignment: center;
         vertical-alignment: center;
         accessible-role: none;

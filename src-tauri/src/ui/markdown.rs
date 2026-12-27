@@ -17,6 +17,7 @@
 
 use std::sync::OnceLock;
 
+use i_slint_core::styled_text::{parse_markdown, StyledText};
 use regex::{Captures, Regex};
 
 macro_rules! re {
@@ -391,6 +392,84 @@ fn url_into(url: &str, out: &mut String) {
             c => out.push(c),
         }
     }
+}
+
+/// The markup as Slint draws it, without the box Slint puts behind inline
+/// code: a fill with a 1 px line round it, tight against the letters, in
+/// colours no property reaches. Slint draws it behind each run of text that
+/// lies inside one code span, so the span goes in as one span a character:
+/// the run is in the code font as before, and inside none of them. A code
+/// span of a single character would still get its box: it is plain text.
+/// None: the markup cannot be read.
+pub fn drawn(markup: &str) -> Option<StyledText> {
+    // Slint's own mark for "an argument goes here", as its compiler writes
+    // it. A model that types it means nothing by it.
+    const HERE: char = '\u{E541}';
+    let markup = markup.replace(HERE, "");
+    let whole = StyledText::from_markdown(&markup).ok()?;
+    if !markup.contains('`') {
+        return Some(whole);
+    }
+    let mut out = String::new();
+    let mut parts: Vec<StyledText> = Vec::new();
+    let mut rest = markup.as_str();
+    while let Some(c) = rest.chars().next() {
+        if c == '\\' {
+            // An escaped character, or a backslash before a line's end.
+            let n = rest.chars().take(2).map(char::len_utf8).sum();
+            out.push_str(&rest[..n]);
+            rest = &rest[n..];
+            continue;
+        }
+        let Some((code, after)) = code_span(rest) else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        };
+        rest = after;
+        if code.chars().nth(1).is_none() {
+            escape_into(code, &mut out);
+            continue;
+        }
+        for c in code.chars() {
+            let mut one = String::new();
+            if c == ' ' {
+                // A span of nothing but a space keeps it as it is.
+                one.push_str("` `");
+            } else {
+                code_into(c.encode_utf8(&mut [0; 4]), &mut one);
+            }
+            parts.push(StyledText::from_markdown(&one).ok()?);
+            out.push(HERE);
+        }
+    }
+    Some(parse_markdown(&out, &parts))
+}
+
+/// The code span `s` starts with, if it does, without its fence and the
+/// space that keeps a backtick off it, and what follows.
+fn code_span(s: &str) -> Option<(&str, &str)> {
+    let run = |s: &str| s.len() - s.trim_start_matches('`').len();
+    let fence = run(s);
+    if fence == 0 {
+        return None;
+    }
+    let body = &s[fence..];
+    let mut at = 0;
+    while let Some(i) = body[at..].find('`') {
+        let start = at + i;
+        let n = run(&body[start..]);
+        if n == fence {
+            let code = &body[..start];
+            let bare = code
+                .strip_prefix(' ')
+                .and_then(|c| c.strip_suffix(' '))
+                .filter(|c| !c.trim().is_empty());
+            return Some((bare.unwrap_or(code), &body[start + n..]));
+        }
+        at = start + n;
+    }
+    None
 }
 
 impl Inline {
@@ -1305,6 +1384,50 @@ mod tests {
         let l = lines("- one\ncontinued\n\n  more");
         assert_eq!(text(&l[0]), "one\ncontinued");
         assert!(matches!(&l[1], Line::Para { depth: 1, .. }));
+    }
+
+    /// Slint boxes a run of code that lies inside one code span. None of
+    /// the spans it is given is longer than a character.
+    #[test]
+    fn inline_code_is_drawn_without_a_box() {
+        for (source, shown, code) in [
+            (
+                inline("run `echo $env:TEMP` now").styled(),
+                "run echo $env:TEMP now",
+                14,
+            ),
+            (
+                inline("**use `Get-Item`** and _`x`_").styled(),
+                "use Get-Item and x",
+                8,
+            ),
+            (inline("none at \u{E541}all").styled(), "none at all", 0),
+            // A fence of two, and a backtick that is only a backtick.
+            (
+                "a ``tick ` in`` it, 3 \\` 4".into(),
+                "a tick ` in it, 3 ` 4",
+                9,
+            ),
+        ] {
+            let styled = drawn(&source).expect("it reads");
+            assert_eq!(i_slint_core::styled_text::get_raw_text(&styled), shown);
+            let said = format!("{styled:?}");
+            let spans: Vec<usize> = said
+                .match_indices("style: Code")
+                .map(|(at, _)| {
+                    let range = said[..at].rsplit("range: ").next().unwrap_or_default();
+                    let (a, b) = range
+                        .split(',')
+                        .next()
+                        .and_then(|r| r.split_once(".."))
+                        .expect("a range");
+                    let byte = |s: &str| s.trim().parse::<usize>().expect("a number");
+                    byte(b) - byte(a)
+                })
+                .collect();
+            assert_eq!(spans.len(), code, "{source}: {said}");
+            assert!(spans.iter().all(|n| *n == 1), "{source}: {spans:?}");
+        }
     }
 
     #[test]

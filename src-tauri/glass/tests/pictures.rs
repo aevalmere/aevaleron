@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use aeval_glass::{render, Backdrop, Behind, Kind, Spec, INK, LABEL_3};
+use aeval_glass::{render, Backdrop, Behind, Kind, Spec, Tone};
 
 // ------------------------------------------------------------------- png
 
@@ -437,6 +437,7 @@ fn compose(desk: &Canvas, s: f32, surfaces: &[Surface], live: bool) -> Canvas {
             height: px(f.h) as u32,
             radius: f.radius * s,
             kind: f.kind,
+            tone: Tone::Light,
             opaque: f.opaque,
             bleed: [bleed; 4],
             room: [bleed; 4],
@@ -444,6 +445,15 @@ fn compose(desk: &Canvas, s: f32, surfaces: &[Surface], live: bool) -> Canvas {
             scale: s,
         };
         let (x, y) = (px(f.x) as i32, px(f.y) as i32);
+        // As the app decides it: from what is behind this surface.
+        let (sum, cells) = back.brightness(x, y, spec.width, spec.height);
+        let tone = if live {
+            Tone::Light.next(sum as f32 / cells.max(1) as f32)
+        } else {
+            Tone::Light
+        };
+        let spec = Spec { tone, ..spec };
+        let ink = tone.colours();
         let behind = Behind {
             backdrop: &back,
             x,
@@ -465,7 +475,7 @@ fn compose(desk: &Canvas, s: f32, surfaces: &[Surface], live: bool) -> Canvas {
                 (f.w - 2.0 * pad) * s,
                 f.lines.min(1),
                 size,
-                INK,
+                ink.ink,
                 &mut rng,
             );
             if f.lines > 1 {
@@ -475,7 +485,7 @@ fn compose(desk: &Canvas, s: f32, surfaces: &[Surface], live: bool) -> Canvas {
                     (f.w - 2.0 * pad) * s,
                     f.lines - 1,
                     size,
-                    if f.lines > 4 { INK } else { LABEL_3 },
+                    if f.lines > 4 { ink.ink } else { ink.label_3 },
                     &mut rng,
                 );
             }

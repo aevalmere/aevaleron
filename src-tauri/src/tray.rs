@@ -11,8 +11,6 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::OnceLock;
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -25,53 +23,16 @@ use crate::state::shared;
 
 const TRAY_ID: &str = "main";
 
-/// The buddy's arrow, 16 px and 32 px PNGs (from lib/tray.js).
-const ICON_16: &str = concat!(
-    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAA40lEQVR42mNgQAInz98NYKAEbF5w4P/ujafmnzx/V4AsA5a1",
-    "rv/f5tz2f/PCA+dPnr9rQJLmk+fvKoAMaLJqAOMVnZvenzx/N4EUAxwWVq+EGwDCc4sW/z95/i5xXgIZMCV+OooBINwfNvH/",
-    "kSPXCHsJ5FxsBoAwKFx2bzyF30snz99twGUAsiEkGwASm5Y6u6DJqsGBkBfmwwyYnb/wfrdvD5gNok+ev9tPTCCuB2lssmpI",
-    "QI/SrUsO3Sc2KuHRBUqRaNFJesJa1bcFHI3bVx0DGaBActIGRdvJ83f3k5Qi6Q4AIKPkKV/EBQ0AAAAASUVORK5CYII=",
-);
-
-/// The 32 px arrow area-resampled to 20 px (125 % scale).
-const ICON_20: &str = concat!(
-    "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAACEElEQVR42q3UTWgTURAA4KhY8IeKKF4EL3oQz57WUqhI0SoI",
-    "Fb0JIrkoeNCCevCw2XRrk1jXFVJoJRKI+TExFks3m0ha2+wPO7Q6/tA/4zvoRRRUEFFDpU+fuhKEJNttB+byDt/O23kzHk9V",
-    "GOacTytN84Bkg2clIpfQwoPnot+LyuNbJszvAiSrlgWqKUMNHAxQ6bhMh6PjCEgOAJI17sG0+YiBAsfTwKHAYlpS3uv6TBcg",
-    "2ewKLGStcm/71d8gS7GtmyZ6hr7qxmwSkGxZEgZI1ilx7bWN2enf56P93kE6Xnz2FJC0LwXcoSS0t/+DdoZPD9B82nxjTZXP",
-    "ApKNTsDduYT+rhbIMng4xJq1YE2VBwDJ9kZg60hs4lM9kGXPfpGmgsMLuj7zApDsrAd23JPVz41AGx2JlSgg2VsPPJWRc99q",
-    "IdePSTTSdWdS4PhLAsd7BY7f1OjKZzKyWqmqohI6EvoHSidkOpZ/MglI1jrtMp+RFBt4Fb2c5FnF3a3+P8+nxUez/YWPgKTF",
-    "Keh9EBl7KbaJowLH73k4BM0To8+T1472LdpV3jwZ/mFa81cAyWonYBN7OpELsaaqs87bF+NfbJBNUS5l5AFJs6tRZP9LvWsU",
-    "gx3Bv425QXVjdg6QbHO9MLTSdGcha32I++/TfMas/PqI6LgxNapcz2YYkPQBkvOAZOuKLF+2F5e9cN3ETzvdpnm7PLtoAAAA",
-    "AElFTkSuQmCC",
-);
-
-/// The 32 px arrow area-resampled to 24 px (150 % scale).
-const ICON_24: &str = concat!(
-    "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACbElEQVR42uXVTWgTQRQA4IgiCB4kBxEF8VDw4kE8eFi1tbWo",
-    "uVTp2Z8ieJEe/EEQBN1uskkX86MmVm0a06a2tUnUbtqkgTZNk+w2mZY4hzY/tgwiVUSkIAYKBcPTkaYkBU3WxpMD77BzmG/f",
-    "vLdvVaqihTDZJ8kZuxzPXkCYbFNVe1FgqHM8/EIQl+TE21sIk13VBg64TSMZQSPAs5t936Lh2QGEyf5qAgc9Fv87wwk9aI+2",
-    "ga3lCQQGpA8IkyaEyfZqAIe9D0e/UIBj2F9hbraAzxn+GJ+eZxEmuzcK1Hmto3l9A78G0DCeMcFLazAnx7MiwmTPRgBNP/+6",
-    "5PBC6I5xtC4QnZxLIUzO/lWXIUyu/A4ohOPGcxj3zSwmkgt3FdcFYXK1HKCr5cB6vgOC3vjyz+uyI0z2KgHM5YA1qE4Lw92T",
-    "IMez9MqaESZbywJTaL7bdcddEUCj/aQB+vlXEIumlhAmDWWBWDQl0juuFKAhnBZgTJwG2uLlASmNHdd7//zWp9qhs9X5SdAI",
-    "To5hLRzDtnAMW1mxJSmdWg8YGvUlz/TDG/PNLCJMDiluU0nOLBcD95qM70VH6CstaGGPP64Dz/1AHmHSqhyQ0tB1zQXaI23f",
-    "OYbt4Ri2BmFiWZ8VnVETwTdTigE5kXV6HgQ8fL2O4xhWvdq6Nf6+WK54PvH1Ohh2RVYUj3OEyQ6EyU7bxcdbivdDgaTv0aWn",
-    "JVn03B6knXOuWmO8dtA08lm/mgWtidg1QQFjtQB1yJ/sdpv9+Y7LduhlPRCNzK1U1PsVAptoFonkwlAkPAtyIptDmNgQJpv/",
-    "xX9bTUP136wf1AQ1I6UbPpgAAAAASUVORK5CYII=",
-);
-
-const ICON_32: &str = concat!(
-    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABsUlEQVR42u2Xv2rDMBDG/Qh+hD6CZ0+GzqWeujbP0LVQhKFZ",
-    "mjYUCpmK+wcK9VAPKRRKIBmagKAgOmUSfgQ/gsoXJBBBDrUsK0sFt0TD/XLf3XdyEBgOZZxQxnPKeBjs4wBg+rAQlHFGGY/2",
-    "AnB3OhHjk1vxtVzXlPGBb4A5ALKYiOHhUMym38KrJDqAgnibfPqTZBtAxeP5KyD6lwRJTAAI/L5crfuVhDK+aUATAAJ3si/6",
-    "kQQATcn1vpCjCklSl8mjvwCoKG7eAYEYuwJI2gAg7s+eVV9AkgPvAKovFrOf7pJgxGwAtkzLXhK5iKwAVEjTspMEAPgXXQBU",
-    "X1hVAgbzUaw6A1wdjRRA1NqG2wKgAUfH11UWk7kWifUeaAsguz935QOsCaDJntWScmbDJoCni6KE2WDUTOMn9U6dAMDjtQR1",
-    "FpOBvKvQ3TtGL3dWAXSxTB7pJgW9m+RxIgOMQ+36LCah4b5qeitIF0yCPg+MCuU2Abxclu624g6AEKU2NaN6pHh5tuMdoENA",
-    "FjkJxAfApgoYS4Boy6f2+XRPKeOlTIyonD7NWlbD/+fb/3F1fgFvqYMQkYvkrgAAAABJRU5ErkJggg==",
-);
-
-/// Every size, smallest first: 100, 125, 150 and 200 % of 16 px.
-const ICONS: [(u32, &str); 4] = [(16, ICON_16), (20, ICON_20), (24, ICON_24), (32, ICON_32)];
+/// Every size, smallest first: 100, 125, 150, 200, 250 and 300 % of 16 px.
+/// The mascot, cropped closer the smaller it is (tools/make-native-icon.py).
+const ICONS: [(u32, &[u8]); 6] = [
+    (16, include_bytes!("../icons/tray-16.png")),
+    (20, include_bytes!("../icons/tray-20.png")),
+    (24, include_bytes!("../icons/tray-24.png")),
+    (32, include_bytes!("../icons/tray-32.png")),
+    (40, include_bytes!("../icons/tray-40.png")),
+    (48, include_bytes!("../icons/tray-48.png")),
+];
 
 /// One menu row. `id` is what a click reports; a separator has id `-`.
 #[derive(Clone, Debug, PartialEq)]
@@ -443,7 +404,7 @@ fn icon_size(scale: f64) -> u32 {
         .iter()
         .map(|(size, _)| *size)
         .find(|size| f64::from(*size) >= want)
-        .unwrap_or(32)
+        .unwrap_or(48)
 }
 
 /// An icon as straight RGBA pixels.
@@ -488,9 +449,8 @@ fn decode(bytes: &[u8]) -> Option<Image> {
 }
 
 fn icon(size: u32) -> Option<Image> {
-    let (_, b64) = ICONS.iter().find(|(s, _)| *s == size)?;
-    let bytes = B64.decode(b64).ok()?;
-    decode(&bytes)
+    let (_, bytes) = ICONS.iter().find(|(s, _)| *s == size)?;
+    decode(bytes)
 }
 
 fn screen_icon_size() -> u32 {
@@ -1393,7 +1353,10 @@ mod tests {
         assert_eq!(icon_size(1.5), 24);
         assert_eq!(icon_size(1.75), 32);
         assert_eq!(icon_size(2.0), 32);
-        assert_eq!(icon_size(3.0), 32);
+        assert_eq!(icon_size(2.25), 40);
+        assert_eq!(icon_size(2.5), 40);
+        assert_eq!(icon_size(3.0), 48);
+        assert_eq!(icon_size(4.0), 48);
     }
 
     #[test]
@@ -1436,15 +1399,14 @@ mod tests {
             [px[i], px[i + 1], px[i + 2], px[i + 3]]
         };
         assert_eq!(at(13, 13), [255, 69, 58, 255], "the dot");
-        assert_eq!(at(2, 2), [200, 200, 200, 200], "the arrow is left alone");
+        assert_eq!(at(2, 2), [200, 200, 200, 200], "the picture is left alone");
         assert_eq!(at(7, 12)[3], 0, "a clear ring around the dot");
-        assert!(marked_icon(16).is_some() && marked_icon(32).is_some());
+        assert!(ICONS.iter().all(|(size, _)| marked_icon(*size).is_some()));
     }
 
     #[test]
     fn icons_decode() {
-        for (size, b64) in ICONS {
-            let bytes = B64.decode(b64).unwrap();
+        for (size, bytes) in ICONS {
             assert_eq!(&bytes[1..4], b"PNG");
             let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
             assert_eq!(w, size);

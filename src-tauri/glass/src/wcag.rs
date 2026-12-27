@@ -1,4 +1,4 @@
-//! WCAG 2 contrast, for the scrim's floor and for the tests.
+//! WCAG 2 contrast, for the bounds text needs and for the tests.
 
 /// One sRGB channel (0..255) as linear light.
 pub fn linear(c: f32) -> f32 {
@@ -39,7 +39,8 @@ mod tests {
     #[test]
     fn the_theme_colours_read_on_paper() {
         let paper = rgb(crate::PAPER);
-        assert!(ratio(rgb(crate::INK), paper) > 10.0);
-        assert!(ratio(rgb(crate::LABEL_3), paper) > 4.5);
+        let c = crate::Tone::Light.colours();
+        assert!(ratio(rgb(c.ink), paper) > 10.0);
+        assert!(ratio(rgb(c.label_3), paper) > 4.5);
     }
 }

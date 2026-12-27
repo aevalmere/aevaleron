@@ -18,6 +18,12 @@
 //! one of Windows' contrast themes instead: `<scene>-<night|desert>.png`,
 //! once each (the desktop behind makes no difference to them).
 //!
+//! Set `AEVAL_SHOT_GLASS` to shoot at another stop of the Glass slider
+//! (`1.0` is Very liquid, 0.75 the default).
+//!
+//! The tone of every page (light glass or dark) is what the app itself would
+//! decide over that desktop: nothing here asks for one.
+//!
 //! Beside the PNGs, in `a11y/<scene>.txt`, is what a screen reader is told
 //! about each scene: the accessibility tree as an outline, then every
 //! control in it that has no name.
@@ -25,7 +31,10 @@
 //! The PNGs go to `<cargo target dir>/shots/pages` (`C:\ct\native\shots\pages`
 //! with the lane wrapper), or to `AEVAL_PAGE_SHOTS` when that is set. Each
 //! scene is shot over a bright desktop and a dark one, at 100%, and the bar
-//! and the answer window at 150% as well: `<scene>-<bright|dark>[@150].png`.
+//! and the answer window at 150% as well:
+//! `<scene>-<bright|dark>-g<stop>[@150].png`, where the stop is the Glass
+//! slider's in hundredths: `g75` is Liquid, what the app starts at, and
+//! `g100` Very liquid.
 //!
 //! What it does not do: show a window (the platform makes every window
 //! hidden and nothing here shows one), start the tray, the hotkeys, a pipe or
@@ -270,9 +279,15 @@ fn live<T: ComponentHandle + 'static>(c: T, hwnd: isize, wants: Option<fn(&T) ->
     }
 }
 
+/// Sets a window's tone: true is dark.
+type TurnTone = Box<dyn Fn(bool)>;
+
 thread_local! {
     /// The page being shot.
     static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
+    /// Turns the kit's tone while the kit is up. It has no glass surface to
+    /// take one from.
+    static KIT_TONE: RefCell<Option<TurnTone>> = const { RefCell::new(None) };
     /// A window that outlives every scene: the shell ends the loop when the
     /// last labelled window goes (shell::forget_label).
     static KEEPER: RefCell<Option<Live>> = const { RefCell::new(None) };
@@ -348,10 +363,9 @@ impl Stage {
     }
 }
 
-/// Paper, 100% text, motion on: the same for every shot, whatever this PC
-/// is set to.
+/// 100% text, motion on: the same for every shot, whatever this PC is set
+/// to. The tone is left to the glass.
 fn paper(t: &Theme<'_>) {
-    t.set_dark(false);
     t.set_text_scale(1.0);
     t.set_reduced_motion(false);
 }
@@ -465,6 +479,7 @@ static SCENES: &[Scene] = &[
     scene("answer-task-hold", false, ANSWER_AT, answer_task_hold),
     scene("answer-done-tip", false, ANSWER_AT, answer_tip),
     scene("history-rows", false, At::Centre, history_rows),
+    scene("history-menu", false, At::Centre, history_menu),
     scene("history-empty", false, At::Centre, history_empty),
     scene("settings-providers", false, At::Centre, settings_providers),
     scene("settings-models", false, At::Centre, settings_models),
@@ -827,8 +842,7 @@ C:\\Temp\\report.csv";
 fn sample_rows(id: u32, source: &str) -> Vec<OutRow> {
     use crate::ui::markdown::{self, Line};
     let rich = |src: &str, plain: &str| {
-        slint::StyledText::from_markdown(src)
-            .unwrap_or_else(|_| slint::StyledText::from_plain_text(plain))
+        markdown::drawn(src).unwrap_or_else(|| slint::StyledText::from_plain_text(plain))
     };
     let lines = markdown::lines(source);
     let mut out = Vec::new();
@@ -1266,64 +1280,76 @@ fn history(stage: &Stage, fill: fn(&HistoryWindow)) -> Result<Live, String> {
 }
 
 fn history_rows(stage: &Stage) -> Result<Live, String> {
+    history(stage, fill_history)
+}
+
+/// The row menu over the list, as a right click opens it.
+fn history_menu(stage: &Stage) -> Result<Live, String> {
     history(stage, |c| {
-        let day = |title: &str| HistRow {
-            header: true,
-            title: ss(title),
-            ..HistRow::default()
-        };
-        let talk = |id: &str, title: &str, reply: &str, meta: &str| HistRow {
-            header: false,
-            id: ss(id),
-            title: ss(title),
-            reply: ss(reply),
-            meta: ss(meta),
-        };
-        c.set_rows(model(vec![
-            day("Today"),
-            talk(
-                "a",
-                "What does this error mean?",
-                "PowerShell stopped at line 14 because Get-Item could not find report.csv.",
-                "12 minutes ago",
-            ),
-            talk(
-                "b",
-                "rename these files by date",
-                "Renamed 12 files in Downloads.",
-                "1 hour ago \u{b7} task",
-            ),
-            talk(
-                "c",
-                "Summarize this page",
-                "The article argues that small teams ship faster when one person owns each decision.",
-                "3 hours ago",
-            ),
-            day("Yesterday"),
-            talk(
-                "d",
-                "Explain this formula",
-                "It adds column C only where column A says Paid.",
-                "Yesterday, 16:40",
-            ),
-            talk(
-                "e",
-                "What does this email want from me?",
-                "A reply by Friday with the two dates you can do.",
-                "Yesterday, 09:12",
-            ),
-            day("Earlier this week"),
-            talk(
-                "f",
-                "What is the total of this column?",
-                "4,812.50, over 37 rows.",
-                "Monday",
-            ),
-        ]));
-        c.set_mark(2);
-        c.set_count_text(ss("6 conversations"));
-        c.set_clear_shown(true);
+        fill_history(c);
+        c.set_menu_x(190.0);
+        c.set_menu_y(270.0);
+        c.set_menu_open(true);
     })
+}
+
+fn fill_history(c: &HistoryWindow) {
+    let day = |title: &str| HistRow {
+        header: true,
+        title: ss(title),
+        ..HistRow::default()
+    };
+    let talk = |id: &str, title: &str, reply: &str, meta: &str| HistRow {
+        header: false,
+        id: ss(id),
+        title: ss(title),
+        reply: ss(reply),
+        meta: ss(meta),
+    };
+    c.set_rows(model(vec![
+        day("Today"),
+        talk(
+            "a",
+            "What does this error mean?",
+            "PowerShell stopped at line 14 because Get-Item could not find report.csv.",
+            "12 minutes ago",
+        ),
+        talk(
+            "b",
+            "rename these files by date",
+            "Renamed 12 files in Downloads.",
+            "1 hour ago \u{b7} task",
+        ),
+        talk(
+            "c",
+            "Summarize this page",
+            "The article argues that small teams ship faster when one person owns each decision.",
+            "3 hours ago",
+        ),
+        day("Yesterday"),
+        talk(
+            "d",
+            "Explain this formula",
+            "It adds column C only where column A says Paid.",
+            "Yesterday, 16:40",
+        ),
+        talk(
+            "e",
+            "What does this email want from me?",
+            "A reply by Friday with the two dates you can do.",
+            "Yesterday, 09:12",
+        ),
+        day("Earlier this week"),
+        talk(
+            "f",
+            "What is the total of this column?",
+            "4,812.50, over 37 rows.",
+            "Monday",
+        ),
+    ]));
+    c.set_mark(2);
+    c.set_count_text(ss("6 conversations"));
+    c.set_clear_shown(true);
 }
 
 fn history_empty(stage: &Stage) -> Result<Live, String> {
@@ -2697,6 +2723,14 @@ fn kit_window(stage: &Stage, layer: bool) -> Result<(kit::Kit, isize), String> {
     let (c, hwnd) = stage.open("kit", false, (780.0, 468.0), kit::Kit::new)?;
     c.set_with_layer(layer);
     kit_contrast(&c);
+    let weak = c.as_weak();
+    KIT_TONE.with(|t| {
+        *t.borrow_mut() = Some(Box::new(move |dark| {
+            if let Some(c) = weak.upgrade() {
+                c.global::<kit::Theme>().set_dark(dark);
+            }
+        }));
+    });
     Ok((c, hwnd))
 }
 
@@ -2864,6 +2898,14 @@ fn place(at: At, size: PhysicalSize, desk: (u32, u32), scale: f32) -> (i32, i32)
     (x.round() as i32, y.round() as i32)
 }
 
+/// Whether a window here would wear the dark tone, by the engine's own rule.
+fn dark_behind(desk: &Pic, at: (i32, i32), size: PhysicalSize) -> bool {
+    use aeval_glass::{Backdrop, Tone};
+    let b = Backdrop::from_rgba(&desk.rgba, desk.w as usize, desk.h as usize, 0, 0);
+    let (sum, cells) = b.brightness(at.0, at.1, size.width, size.height);
+    Tone::Light.next(sum as f32 / cells.max(1) as f32) == Tone::Dark
+}
+
 /// The contrast theme AEVAL_SHOT_CONTRAST names, and the word for it in
 /// the file names.
 fn contrast_theme() -> Option<(&'static str, Palette)> {
@@ -2982,6 +3024,13 @@ fn shoot(
     };
     for (tone, desk) in desks {
         let tone = theme.map_or(*tone, |(word, _)| word);
+        // Which stop of the Glass slider this is: pictures of one stop say
+        // nothing about another. A contrast theme has no glass.
+        let stop = if theme.is_some() {
+            String::new()
+        } else {
+            format!("-g{}", (crate::backdrop::intensity() * 100.0).round())
+        };
         let behind = desk.clone();
         let at = on_ui(move || -> Result<(i32, i32), String> {
             LIVE.with(|l| {
@@ -2997,6 +3046,12 @@ fn shoot(
                 glass(GlassStep::Contrast(theme.map(|(_, p)| p)));
                 glass(GlassStep::Origin(live.hwnd, at.0, at.1));
                 glass(GlassStep::Flush);
+                let size = live.held.window().size();
+                KIT_TONE.with(|t| {
+                    if let Some(turn) = t.borrow().as_ref() {
+                        turn(theme.is_none() && dark_behind(&behind, at, size));
+                    }
+                });
                 Ok(at)
             })
         })??;
@@ -3020,9 +3075,13 @@ fn shoot(
         };
         let pic = compose(desk, &shot, at, scene.layered, crop, scale);
         let name = if scale > 1.0 {
-            format!("{}-{tone}@{}.png", scene.name, (scale * 100.0).round())
+            format!(
+                "{}-{tone}{stop}@{}.png",
+                scene.name,
+                (scale * 100.0).round()
+            )
         } else {
-            format!("{}-{tone}.png", scene.name)
+            format!("{}-{tone}{stop}.png", scene.name)
         };
         write_png(&out.join(&name), &pic)?;
         println!(
@@ -3048,6 +3107,12 @@ fn drive(out: &Path) -> (Vec<String>, Vec<String>) {
     // Pages are themed as they are built (Stage::page), so the pretend
     // contrast theme is set before any is.
     a11y::contrast::force(Some(contrast_theme().map(|(_, p)| p)));
+    if let Some(k) = std::env::var("AEVAL_SHOT_GLASS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        crate::backdrop::set_intensity(k);
+    }
     for scale in [1.0f32, 1.5] {
         let mut desks = Vec::new();
         for (tone, bright) in [("bright", true), ("dark", false)] {
